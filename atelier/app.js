@@ -30,8 +30,9 @@ const App = {
   view: { cx: 100, cy: 100, scale: 3 },
   sel: [], selOp: "id",
   hist: { undo: [], redo: [] },
-  opts: { snap: true, grid: 10, color: true, thick: false },
-  to: { sides: 6, points: 8, ratio: 45, leafW: 45, circleMode: "kreis", rectCenter: false, stab: 12, offset: 3, offsetBoth: false,
+  opts: { snap: true, grid: { on: true, x: 10, y: 10, center: false }, color: true, thick: false },
+  fitScale: 3,
+  to: { sides: 6, points: 8, ratio: 45, leafW: 45, circleMode: "kreis", rectCenter: false, stab: 16, offset: 3, swingCorner: false, offsetBoth: false,
         corner: false, slot: 1, repN: 8, repCenter: "mitte", repFull: true, repStep: 45, rowN: 4, rowDx: 20, rowDy: 0 },
   st: null,          // laufende Werkzeug-Aktion
   hover: null,
@@ -44,6 +45,7 @@ const App = {
 const I = { // 24er-Icons
   select: '<path d="M5 3l14 8-6 1.5L10 19z"/>',
   line: '<path d="M4 20L20 4"/><circle cx="4" cy="20" r="1.8"/><circle cx="20" cy="4" r="1.8"/>',
+  swing: '<path d="M3 19C6 8 12 6 14 12s5 4 7-6"/><circle cx="3" cy="19" r="1.6"/><circle cx="21" cy="6" r="1.6"/><path d="M11 6l2 3" stroke-dasharray="2 2"/>',
   curve: '<path d="M3 18c4-12 8 4 12-6s5-6 6-6"/><circle cx="3" cy="18" r="1.6"/><circle cx="12" cy="9" r="1.6"/><circle cx="21" cy="6" r="1.6"/>',
   brush: '<path d="M14 4l6 6-9 9H5v-6z"/><path d="M12 6l6 6"/>',
   rect: '<rect x="4" y="5" width="16" height="14" rx="1"/>',
@@ -63,6 +65,7 @@ const TOOLS = [
   { group: "Zeichnen" },
   { id: "line", name: "Linie", key: "l" },
   { id: "curve", name: "Kurve", key: "k" },
+  { id: "swing", name: "Schwung", key: "w" },
   { id: "brush", name: "Pinsel", key: "p" },
   { group: "Formen" },
   { id: "rect", name: "Rechteck", key: "r" },
@@ -82,6 +85,7 @@ const HINTS = {
   select: "<b>Auswählen:</b> Form anklicken, dann ziehen zum Verschieben. Ecken des Rahmens = Größe, runder Griff = drehen. Punkte ziehen = Form ändern, Doppelklick auf Punkt = rund/eckig, Doppelklick auf Linie = Punkt einfügen. Leere Fläche ziehen = Ansicht verschieben.",
   line: "<b>Linie:</b> Anfang anklicken und bis zum Ende ziehen – oder zweimal klicken. <span class='kbd'>Umschalt</span> = in 15°-Schritten.",
   curve: "<b>Kurve:</b> Punkt für Punkt anklicken. Ersten Punkt anklicken = schließen. Doppelklick oder <span class='kbd'>Enter</span> = fertig, <span class='kbd'>Rücktaste</span> = letzten Punkt weg.",
+  swing: "<b>Schwung:</b> 1. Anfang klicken, 2. Ende klicken, 3. Maus zur Seite bewegen – die Linie biegt sich mit – und klicken. Danach gleich zum nächsten Punkt weiterklicken. Fertig: <span class='kbd'>Enter</span>, rechte Maustaste oder letzten Punkt nochmals anklicken. Ersten Punkt anklicken = schließen.",
   brush: "<b>Pinsel:</b> Frei zeichnen. Danach lässt sich die Linie mit einem Regler glätten.",
   rect: "<b>Rechteck:</b> Von Ecke zu Ecke ziehen. Einfach klicken = 40-mm-Quadrat. <span class='kbd'>Umschalt</span> = Quadrat.",
   circle: "<b>Kreis:</b> In der Mitte ansetzen und nach außen ziehen. Einfach klicken = Kreis mit 20 mm Radius.",
@@ -97,7 +101,7 @@ const HINTS = {
 
 // ------------------------------------------------------------------ Fliese
 function newTile(type = "mitte", name) {
-  return { id: C.uid("t"), name: name || "Neue Fliese", type, size: 200, sym: "none", palette: App.palette, shapes: [], erasers: [], fills: [],
+  return { id: C.uid("t"), name: name || "Neue Fliese", type, types: [type], size: 200, sym: "none", palette: App.palette, shapes: [], erasers: [], fills: [],
     bg: null, bgOpacity: 0.5, bgShow: true, created: Date.now(), updated: Date.now() };
 }
 function sampleTile() {
@@ -139,6 +143,68 @@ function buildCanvas() {
   L.over = svgEl("g", {}, svg);
 }
 
+// Rasterlinien innerhalb der Fliese (von der Kante oder symmetrisch von der Mitte aus)
+function gridLines(step, S) {
+  const out = [];
+  if (!(step > 0.2)) return out;
+  if (App.opts.grid.center) {
+    for (let v = S / 2; v > 1e-6; v -= step) out.push(v);
+    for (let v = S / 2 + step; v < S - 1e-6; v += step) out.push(v);
+  } else for (let v = step; v < S - 1e-6; v += step) out.push(v);
+  return out;
+}
+function saveGrid() { try { localStorage.setItem("fa-grid", JSON.stringify(App.opts.grid)); } catch (e) {} updateGridLabel(); }
+function updateGridLabel() {
+  const G = App.opts.grid;
+  $("#grid-label").textContent = G.on ? `Raster ${fmt(G.x)} × ${fmt(G.y)} mm` : "Raster aus";
+}
+function openGridMenu(btn) {
+  closeFloatMenu();
+  const G = App.opts.grid, S = App.tile.size;
+  const m = document.createElement("div");
+  m.className = "menu grid-pop"; m.id = "float-menu";
+  const r = btn.getBoundingClientRect();
+  m.style.bottom = (innerHeight - r.top + 8) + "px"; m.style.left = Math.max(8, Math.min(r.left, innerWidth - 316)) + "px";
+  m.innerHTML = `<strong>Raster</strong>
+    <label class="row"><input type="checkbox" id="g-on" ${G.on ? "checked" : ""}> Raster zeigen und daran einrasten</label>
+    <label class="field"><span>Abstand waagerecht (x)</span><input type="number" id="g-x" min="0.5" max="${S}" step="0.5" value="${G.x}"></label>
+    <label class="field"><span>Abstand senkrecht (y)</span><input type="number" id="g-y" min="0.5" max="${S}" step="0.5" value="${G.y}"></label>
+    <label class="field"><span>… oder Fliese teilen in (x)</span><input type="number" id="g-nx" min="1" max="200" step="1" value="${+(S / G.x).toFixed(2)}"></label>
+    <label class="field"><span>… und (y) Teile</span><input type="number" id="g-ny" min="1" max="200" step="1" value="${+(S / G.y).toFixed(2)}"></label>
+    <label class="row"><input type="checkbox" id="g-center" ${G.center ? "checked" : ""}> Von der Mitte aus</label>
+    <div class="row" style="gap:6px;flex-wrap:wrap">${[[5, 5], [10, 10], [12.5, 12.5], [20, 20], [25, 25]].map(([x, y]) => `<button class="btn" data-g="${x},${y}" style="padding:3px 8px">${fmt(x)} mm</button>`).join("")}</div>
+    <p class="help" style="margin:0">Beispiel: 8 Teile auf 200 mm ergibt 25 mm Abstand. „Von der Mitte aus“ legt eine Rasterlinie genau durch die Fliesenmitte.</p>`;
+  document.body.appendChild(m);
+  const apply = () => { App.keyCache = null; saveGrid(); renderAll(); };
+  const sync = () => { $("#g-x").value = +G.x.toFixed(3); $("#g-y").value = +G.y.toFixed(3); $("#g-nx").value = +(S / G.x).toFixed(2); $("#g-ny").value = +(S / G.y).toFixed(2); };
+  $("#g-on").onchange = e => { G.on = e.target.checked; apply(); };
+  $("#g-center").onchange = e => { G.center = e.target.checked; apply(); };
+  $("#g-x").onchange = e => { const v = +e.target.value; if (v >= 0.5) { G.x = v; sync(); apply(); } };
+  $("#g-y").onchange = e => { const v = +e.target.value; if (v >= 0.5) { G.y = v; sync(); apply(); } };
+  $("#g-nx").onchange = e => { const v = +e.target.value; if (v >= 1) { G.x = S / v; sync(); apply(); } };
+  $("#g-ny").onchange = e => { const v = +e.target.value; if (v >= 1) { G.y = S / v; sync(); apply(); } };
+  m.querySelectorAll("[data-g]").forEach(b => b.onclick = () => { const [x, y] = b.dataset.g.split(",").map(Number); G.x = x; G.y = y; G.on = true; $("#g-on").checked = true; sync(); apply(); });
+  setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
+}
+function floatAway(e) { if (!e.target.closest("#float-menu") && !e.target.closest("#btn-grid") && !e.target.closest("#zoom-pct")) closeFloatMenu(); }
+function closeFloatMenu() { const m = $("#float-menu"); if (m) m.remove(); document.removeEventListener("pointerdown", floatAway); }
+function openZoomMenu(btn) {
+  closeFloatMenu();
+  const m = document.createElement("div");
+  m.className = "menu"; m.id = "float-menu"; m.style.minWidth = "140px";
+  const r = btn.getBoundingClientRect();
+  m.style.bottom = (innerHeight - r.top + 8) + "px"; m.style.left = (r.left - 20) + "px";
+  m.innerHTML = [50, 100, 200, 400, 800, 1600].map(p => `<button data-z="${p}">${p} %${p === 100 ? "<small>ganze Fliese</small>" : ""}</button>`).join("");
+  document.body.appendChild(m);
+  m.querySelectorAll("[data-z]").forEach(b => b.onclick = () => { setZoomPct(+b.dataset.z); closeFloatMenu(); });
+  setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
+}
+function setZoomPct(pct) { App.view.scale = C.clamp(App.fitScale * pct / 100, 0.4, 200); applyView(); }
+function updateZoomUI() {
+  const pct = App.view.scale / App.fitScale * 100;
+  const zp = $("#zoom-pct"); if (zp) zp.textContent = Math.round(pct) + " %";
+  const zr = $("#zoom-range"); if (zr && document.activeElement !== zr) zr.value = Math.round(Math.log2(pct / 100) * 100);
+}
 function canvasSize() { const r = svg.getBoundingClientRect(); return [Math.max(r.width, 10), Math.max(r.height, 10)]; }
 function applyView() {
   const [w, h] = canvasSize(), v = App.view;
@@ -146,18 +212,20 @@ function applyView() {
   svg.setAttribute("viewBox", `${v.cx - vw / 2} ${v.cy - vh / 2} ${vw} ${vh}`);
   L.outside.setAttribute("x", v.cx - vw); L.outside.setAttribute("y", v.cy - vh);
   L.outside.setAttribute("width", vw * 2); L.outside.setAttribute("height", vh * 2);
+  updateZoomUI();
   renderOverlay();
 }
 function fitView() {
   const [w, h] = canvasSize(), S = App.tile.size, m = 40;
   App.view.scale = Math.min((w - m * 2) / S, (h - m * 2) / S);
+  App.fitScale = App.view.scale;
   App.view.cx = S / 2; App.view.cy = S / 2 + 4;
   applyView();
 }
 function zoomAt(f, px, py) {
   const v = App.view;
   const p = px === undefined ? [v.cx, v.cy] : toMM({ clientX: px, clientY: py });
-  const ns = C.clamp(v.scale * f, 0.4, 80);
+  const ns = C.clamp(v.scale * f, 0.4, 200);
   const k = v.scale / ns;
   v.cx = p[0] + (v.cx - p[0]) * k; v.cy = p[1] + (v.cy - p[1]) * k; v.scale = ns;
   applyView();
@@ -196,10 +264,10 @@ function renderAll() {
     L.bgimg.removeAttribute("display");
   } else L.bgimg.setAttribute("display", "none");
   // Raster
-  const g = App.opts.grid;
   let d = "";
-  if (g > 0) for (let x = g; x < S - 1e-6; x += g) d += `M${x} 0V${S}M0 ${x}H${S}`;
-  L.grid.setAttribute("d", d);
+  for (const x of gridLines(App.opts.grid.x, S)) d += `M${x} 0V${S}`;
+  for (const y of gridLines(App.opts.grid.y, S)) d += `M0 ${y}H${S}`;
+  L.grid.setAttribute("d", App.opts.grid.on ? d : "");
   // Achsen
   L.axes.innerHTML = "";
   for (const [a, b] of C.groupAxes(t.sym, S)) svgEl("line", { x1: a[0], y1: a[1], x2: b[0], y2: b[1] }, L.axes);
@@ -207,8 +275,9 @@ function renderAll() {
   L.type.innerHTML = "";
   const mark = (x1, y1, x2, y2) => svgEl("line", { x1, y1, x2, y2, stroke: "var(--accent)", "stroke-width": 3.2, "stroke-linecap": "round" }, L.type);
   const label = (x, y, txt, rot = 0) => { const e = svgEl("text", { x, y, "font-size": 5, fill: "var(--accent)", "font-family": "Barlow Condensed, sans-serif", "font-weight": 600, "text-anchor": "middle", transform: rot ? `rotate(${rot} ${x} ${y})` : "" }, L.type); e.textContent = txt; };
-  if (t.type === "rand" || t.type === "ecke") { mark(0, S + 4, S, S + 4); label(S / 2, S + 11, "Außenkante der Fläche"); }
-  if (t.type === "ecke") { mark(-4, 0, -4, S); label(-9, S / 2, "Außenkante der Fläche", -90); }
+  const ty = tileTypes(t);
+  if (ty.includes("rand") || ty.includes("ecke")) { mark(0, S + 4, S, S + 4); label(S / 2, S + 11, ty.includes("ecke") ? "Außenkante (Rand und Ecke)" : "Außenkante der Fläche (Randfliese)"); }
+  if (ty.includes("ecke")) { mark(-4, 0, -4, S); label(-9, S / 2, "Außenkante (Eckfliese)", -90); }
   renderFaces();
   renderLines();
   renderOverlay();
@@ -261,6 +330,7 @@ function renderOverlay() {
   if (st && st.points) for (const p of st.points) svgEl("circle", { cx: p[0], cy: p[1], r: px(4), fill: "var(--paper)", stroke: "var(--accent)", "stroke-width": 2, ...sw }, L.over);
   if (st && st.center) svgEl("circle", { cx: st.center[0], cy: st.center[1], r: px(5), fill: "var(--accent)" }, L.over);
   if (st && st.guide) svgEl("path", { d: C.ptsToD(st.guide), fill: "none", stroke: "var(--accent)", "stroke-dasharray": "3 3", ...sw }, L.over);
+  drawCheckOverlay();
   // Einrastpunkt
   if (App.snapMark) {
     const p = App.snapMark.p, r = px(6);
@@ -395,9 +465,10 @@ function snap(p, opt = {}) {
     const d = C.dist(p, k.p) + k.prio * px(2);
     if (d < tol && (!best || d < best.d)) best = { d, p: k.p, label: k.label };
   }
-  if (!best && App.opts.grid > 0) {
-    const g = App.opts.grid, q = [Math.round(p[0] / g) * g, Math.round(p[1] / g) * g];
-    if (C.dist(p, q) < tol * 0.8) best = { p: q, label: "" };
+  if (!best && App.opts.grid.on && !opt.noGrid) {
+    const G = App.opts.grid, S = App.tile.size, o = G.center ? S / 2 : 0;
+    const q = [o + Math.round((p[0] - o) / G.x) * G.x, o + Math.round((p[1] - o) / G.y) * G.y];
+    if (C.dist(p, q) < tol * 0.8) best = { p: q, label: "Raster" };
   }
   if (!best && !opt.noLine) {
     // auf einer vorhandenen Linie
@@ -418,7 +489,7 @@ function snapAngle(a, p) {
 // ------------------------------------------------------------------ Verlauf & Änderungen
 function snapshot() {
   const t = App.tile;
-  return JSON.stringify({ shapes: t.shapes, erasers: t.erasers, fills: t.fills, sym: t.sym, size: t.size, type: t.type, name: t.name });
+  return JSON.stringify({ shapes: t.shapes, erasers: t.erasers, fills: t.fills, sym: t.sym, size: t.size, type: t.type, types: t.types, name: t.name, okEnds: t.okEnds || [] });
 }
 function pushHistory() {
   App.hist.undo.push(snapshot());
@@ -678,10 +749,73 @@ Tools.curve = {
     addShapes([{ t: "path", p: st.pts, c, closed }]);
   },
 };
+// --- Schwung: Anfang, Ende, dann biegen – Punkt für Punkt weiter
+Tools.swing = {
+  down(p, e) {
+    const st = App.st, tol = px(10), now = Date.now();
+    if (!st) { const q = snap(p); App.st = { pts: [q], c: [true], phase: "point", points: [q], last: now }; return; }
+    if (st.phase === "point") {
+      const q = snap(p);
+      if (st.pts.length >= 2 && C.dist(q, st.pts[st.pts.length - 1]) < tol) { this.finish(false); return; }
+      const closing = st.pts.length >= 3 && C.dist(q, st.pts[0]) < tol;
+      st.pending = closing ? st.pts[0].slice() : q; st.closing = closing; st.phase = "bend"; st.last = now;
+      this.move(p, e); return;
+    }
+    if (st.phase === "bend") {
+      // Doppelklick auf den gerade gesetzten Punkt = fertig (gerades letztes Stück)
+      if (now - st.last < 400 && C.dist(p, st.pending) < tol) { st.pts.push(st.pending); st.c.push(true); st.pending = null; this.finish(false); return; }
+      st.pts.push(p.slice()); st.c.push(false);
+      if (st.closing) { this.finish(true); return; }
+      st.pts.push(st.pending); st.c.push(!!App.to.swingCorner);
+      st.pending = null; st.phase = "point"; st.last = now;
+      st.points = st.pts.filter((_, i) => i % 2 === 0);
+      this.move(p, e);
+    }
+  },
+  move(p, e) {
+    const st = App.st;
+    if (!st) { snap(p); renderOverlay(); return; }
+    if (st.phase === "point") {
+      const q = snap(p);
+      st.preview = { t: "path", p: [...st.pts, q], c: [...st.c, true], closed: false };
+      st.guide = null;
+    } else {
+      App.snapMark = null;
+      st.preview = { t: "path", p: [...st.pts, p, st.pending], c: [...st.c, false, true], closed: false };
+      st.guide = [st.pts[st.pts.length - 1], st.pending];
+    }
+    st.dash = false;
+    renderOverlay();
+  },
+  key(k) {
+    const st = App.st; if (!st) return;
+    if (k === "Enter") this.finish(false);
+    if (k === "Backspace") {
+      if (st.phase === "bend") { st.pending = null; st.phase = "point"; }
+      else if (st.pts.length > 1) { st.pts.splice(-2, 2); st.c.splice(-2, 2); }
+      else App.st = null;
+      if (App.st) st.points = st.pts.filter((_, i) => i % 2 === 0);
+      renderOverlay();
+    }
+  },
+  finish(closed) {
+    const st = App.st; App.st = null; App.snapMark = null;
+    if (!st) return;
+    if (st.phase === "bend" && st.pending && !closed) {
+      const a = st.pts[st.pts.length - 1];
+      st.pts.push(C.lerp(a, st.pending, 0.5)); st.c.push(false); st.pts.push(st.pending); st.c.push(true);
+    }
+    if (st.pts.length < 2) { renderOverlay(); return; }
+    const c = st.c.slice();
+    if (closed) { c[0] = !!App.to.swingCorner; } else { c[0] = true; c[c.length - 1] = true; }
+    addShapes([{ t: "path", p: st.pts, c, closed }]);
+  },
+};
 // --- Pinsel mit Stabilisator
 Tools.brush = {
   down(p) {
     closePopover();
+    p = snap(p, { noGrid: true }); App.snapMark = null;  // Anfang rastet an Linien ein
     App.st = { raw: [p.slice()], pos: p.slice(), drawing: true, dash: false };
     App.st.preview = { t: "poly", p: App.st.raw, closed: false };
   },
@@ -703,6 +837,10 @@ Tools.brush = {
     if (!st || !st.drawing) return;
     st.drawing = false; st.guide = null;
     if (st.raw.length < 3 || C.polylineLength(st.raw) < 2) { App.st = null; renderOverlay(); return; }
+    // Ende an einer Linie in der Nähe einrasten, damit der Steg später verbunden ist
+    const last = st.raw[st.raw.length - 1], q = snap(last, { noGrid: true });
+    if (App.snapMark && C.dist(q, last) > 1e-6) st.raw.push(q);
+    App.snapMark = null;
     openSmoothing(st.raw);
   },
 };
@@ -881,7 +1019,7 @@ let popoverEl = null;
 function closePopover() { if (popoverEl) { popoverEl.remove(); popoverEl = null; } }
 function openSmoothing(raw) {
   closePopover();
-  const level = App.to.smoothLevel ?? 40;
+  const level = App.to.smoothLevel ?? 50;
   popoverEl = document.createElement("div");
   popoverEl.className = "popover";
   popoverEl.innerHTML = `<div class="row"><strong style="flex:1">Linie glätten</strong><span class="label-sm" id="sm-val"></span></div>
@@ -928,10 +1066,15 @@ svg.addEventListener("pointermove", e => {
   }
   const T = Tools[App.tool];
   if (T && T.move) T.move(p, e);
-  else if (["line", "curve", "rect", "circle", "polygon", "star", "leaf", "arc"].includes(App.tool)) { snap(p); renderOverlay(); }
+  else if (["line", "curve", "swing", "rect", "circle", "polygon", "star", "leaf", "arc"].includes(App.tool)) { snap(p); renderOverlay(); }
 });
 svg.addEventListener("pointerup", e => {
-  if (panState) { panState = null; svg.className.baseVal = App.tool === "select" ? "cur-grab" : "cur-cross"; return; }
+  if (panState) {
+    const moved = Math.hypot(e.clientX - panState.start[0], e.clientY - panState.start[1]) > 4;
+    panState = null; svg.className.baseVal = App.tool === "select" ? "cur-grab" : "cur-cross";
+    if (!moved && e.button === 2 && App.st && (App.tool === "swing" || App.tool === "curve")) Tools[App.tool].finish(false);
+    return;
+  }
   if (!pointerDown) return;
   pointerDown = false;
   const T = Tools[App.tool];
@@ -1005,6 +1148,185 @@ function repeatRow() {
   toast(`${add.length} Kopien angelegt`);
 }
 
+
+// ------------------------------------------------------------------ Linien-Prüfung
+// Findet Linienenden, die nicht an einer anderen Linie andocken (Lücke), über eine Linie
+// hinausschießen (Überstand) oder ganz frei enden. Solche Stellen ergeben später einen
+// offenen Steg in der Schablone.
+const CHECK_GAP = 5;    // mm – bis zu diesem Abstand gilt ein freies Ende als „knapp verfehlt“
+const CHECK_OVER = 3;   // mm – kürzere Stummel hinter einer Kreuzung gelten als Überstand
+function findLineIssues() {
+  const arr = ensureArrangement(), t = App.tile, S = t.size, ops = C.GROUPS[t.sym].ops;
+  const key = p => Math.round(p[0] * 50) + ":" + Math.round(p[1] * 50);
+  const deg = new Map();
+  for (const pc of arr.pieces) for (const p of [pc.pts[0], pc.pts[pc.pts.length - 1]]) deg.set(key(p), (deg.get(key(p)) || 0) + 1);
+  const ok = (t.okEnds || []).flatMap(e => ops.map(op => C.opApply(op, [e.x, e.y], S)));
+  const issues = [];
+  for (const pc of arr.pieces) {
+    if (pc.frame) continue;
+    for (const end of [0, 1]) {
+      const E = end ? pc.pts[pc.pts.length - 1] : pc.pts[0];
+      const O = end ? pc.pts[0] : pc.pts[pc.pts.length - 1];
+      if ((deg.get(key(E)) || 0) !== 1) continue;
+      if (Math.min(E[0], E[1], S - E[0], S - E[1]) < 0.05) continue;
+      if (ok.some(q => C.dist(q, E) < 0.5)) continue;
+      // Spiegelbilder derselben Stelle nur einmal zeigen
+      if (issues.some(is => ops.some(op => C.dist(C.opApply(op, is.E, S), E) < 0.05))) continue;
+      const degO = deg.get(key(O)) || 0;
+      if (pc.len < CHECK_OVER && degO >= 3) { issues.push({ kind: "over", E, piece: pc, len: pc.len }); continue; }
+      let best = null;
+      for (const q of arr.pieces) {
+        if (q === pc) continue;
+        const [d, pt] = C.distToPolyline(E, q.pts);
+        if (!best || d < best.d) best = { d, pt };
+      }
+      if (best && best.d < CHECK_GAP) issues.push({ kind: "gap", E, piece: pc, end, Q: best.pt, len: best.d });
+      else issues.push({ kind: "free", E, piece: pc, end });
+    }
+  }
+  return issues;
+}
+// Form und Ende finden, zu dem ein Linienende gehört (auch bei Spiegelbildern)
+function shapeEndAt(E) {
+  const t = App.tile, S = t.size;
+  for (const s of t.shapes) {
+    if (s.t === "ellipse" || s.closed) continue;
+    for (const op of C.GROUPS[t.sym].ops) {
+      const pl = C.flatten(C.shapeImage(s, op, S), 0.5)[0];
+      if (!pl) continue;
+      if (C.dist(pl[0], E) < 0.05) return { s, op, which: 0, pl };
+      if (C.dist(pl[pl.length - 1], E) < 0.05) return { s, op, which: 1, pl };
+    }
+  }
+  return null;
+}
+function gapTarget(is) {
+  // Linie in ihrer Richtung verlängern, bis sie eine andere Linie trifft – sonst nächster Punkt
+  const arr = App.arr, pts = is.piece.pts, n = pts.length;
+  const A = is.end ? pts[Math.max(0, n - 4)] : pts[Math.min(n - 1, 3)];
+  const dir = [is.E[0] - A[0], is.E[1] - A[1]], L = Math.hypot(dir[0], dir[1]);
+  if (L > 1e-9) {
+    const u = [dir[0] / L, dir[1] / L], far = [is.E[0] + u[0] * CHECK_GAP * 1.6, is.E[1] + u[1] * CHECK_GAP * 1.6];
+    let hit = null;
+    for (const q of arr.pieces) {
+      if (q === is.piece) continue;
+      for (let i = 0; i < q.pts.length - 1; i++) {
+        const a = q.pts[i], b = q.pts[i + 1];
+        const r = [far[0] - is.E[0], far[1] - is.E[1]], s = [b[0] - a[0], b[1] - a[1]];
+        const den = r[0] * s[1] - r[1] * s[0];
+        if (Math.abs(den) < 1e-12) continue;
+        const w = [a[0] - is.E[0], a[1] - is.E[1]];
+        const tt = (w[0] * s[1] - w[1] * s[0]) / den, uu = (w[0] * r[1] - w[1] * r[0]) / den;
+        if (tt > 1e-6 && tt <= 1 && uu >= 0 && uu <= 1 && (!hit || tt < hit.t)) hit = { t: tt, p: [is.E[0] + r[0] * tt, is.E[1] + r[1] * tt] };
+      }
+    }
+    if (hit) return hit.p;
+  }
+  return is.Q;
+}
+function canAutoFix(is) {
+  if (is.kind === "over") return true;
+  if (is.kind !== "gap") return false;
+  const se = shapeEndAt(is.E);
+  return !!se && ["line", "path", "poly", "arc"].includes(se.s.t);
+}
+function autoFix(is) {
+  const t = App.tile;
+  if (is.kind === "over") {
+    const m = C.pointAtLength(is.piece.pts, is.piece.len / 2);
+    t.erasers.push({ x: C.r3(m[0]), y: C.r3(m[1]) });
+    return true;
+  }
+  const se = shapeEndAt(is.E);
+  if (!se) return false;
+  const target = gapTarget(is);
+  const src = C.opApply(C.opInverse(se.op), target, t.size);
+  const s = se.s;
+  if (s.t === "arc") {
+    // Bogen bis zur Zielrichtung verlängern bzw. kürzen
+    const a = Math.atan2(src[1] - s.cy, src[0] - s.cx);
+    const srcE = C.opApply(C.opInverse(se.op), is.E, t.size);
+    const isStart = C.dist(srcE, [s.cx + s.r * Math.cos(s.a0), s.cy + s.r * Math.sin(s.a0)]) < 0.1;
+    const cur = isStart ? s.a0 : s.a1;
+    let d = a - cur; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+    if (isStart) s.a0 += d; else s.a1 += d;
+    return true;
+  }
+  // Beim Spiegelbild gehört das gefundene Ende zum gleichen Index der Quellform
+  const idx = se.which === 0 ? 0 : s.p.length - 1;
+  s.p[idx] = src;
+  return true;
+}
+function startLineCheck(then) {
+  const issues = findLineIssues();
+  if (!issues.length) { closeCheck(); toast("Linien geprüft: alle Linien sind verbunden ✓"); if (then) then(); return; }
+  App.check = { issues, i: 0, then };
+  showCheck();
+}
+function closeCheck() { App.check = null; const p = $("#check-pop"); if (p) p.remove(); renderOverlay(); }
+function recheck() {
+  const c = App.check; if (!c) return;
+  c.issues = findLineIssues();
+  if (!c.issues.length) { const then = c.then; closeCheck(); toast("Alle Stellen sind erledigt ✓"); if (then) then(); return; }
+  c.i = Math.min(c.i, c.issues.length - 1);
+  showCheck();
+}
+function focusIssue(is) {
+  const [w, h] = canvasSize();
+  App.view.scale = Math.min(w, h) / 24;
+  App.view.cx = is.E[0]; App.view.cy = is.E[1];
+  applyView();
+}
+function showCheck() {
+  const c = App.check; if (!c) return;
+  const is = c.issues[c.i];
+  let p = $("#check-pop");
+  if (!p) { p = document.createElement("div"); p.id = "check-pop"; p.className = "popover"; p.style.width = "min(560px, 94%)"; p.style.bottom = "66px"; $("#stage").appendChild(p); }
+  const mm = v => fmt(v) + " mm";
+  const text = is.kind === "gap" ? `Hier endet eine Linie <b>${mm(is.len)}</b> vor einer anderen Linie. In der Schablone gäbe das eine Lücke im Steg.`
+    : is.kind === "over" ? `Hier ragt eine Linie <b>${mm(is.len)}</b> über eine andere Linie hinaus.`
+      : `Diese Linie endet frei, ohne eine andere Linie zu berühren.`;
+  const fixable = c.issues.filter(canAutoFix).length;
+  p.innerHTML = `<div class="row"><strong style="flex:1">Linien-Prüfung · Stelle ${c.i + 1} von ${c.issues.length}</strong>
+      <button class="btn" id="ck-prev" ${c.i ? "" : "disabled"} aria-label="Vorherige Stelle">‹</button><button class="btn" id="ck-next" ${c.i < c.issues.length - 1 ? "" : "disabled"} aria-label="Nächste Stelle">›</button></div>
+    <p class="help" style="margin:0;font-size:14px;color:var(--fg)">${text}</p>
+    <div class="row">
+      ${canAutoFix(is) ? `<button class="btn primary" id="ck-fix">${is.kind === "over" ? "Überstand abschneiden" : "Lücke schließen"}</button>` : ""}
+      <button class="btn" id="ck-edit">Selbst korrigieren</button>
+      <button class="btn" id="ck-ok">Ist so richtig</button>
+    </div>
+    <div class="row" style="border-top:1px solid var(--line);padding-top:8px">
+      ${fixable > 1 ? `<button class="btn" id="ck-all">Alle automatisch reparieren (${fixable})</button>` : ""}
+      <span class="spacer"></span>
+      <button class="btn" id="ck-close">Prüfung beenden</button>
+      ${c.then ? `<button class="btn primary" id="ck-go">Trotzdem speichern</button>` : ""}
+    </div>`;
+  const on = (id, fn) => { const el = $("#" + id); if (el) el.onclick = fn; };
+  on("ck-prev", () => { c.i--; showCheck(); });
+  on("ck-next", () => { c.i++; showCheck(); });
+  on("ck-fix", () => { edit(() => autoFix(is)); ensureArrangement(); recheck(); });
+  on("ck-all", () => { edit(() => { for (const x of c.issues) if (canAutoFix(x)) { ensureArrangement(); autoFix(x); } }); ensureArrangement(); recheck(); });
+  on("ck-ok", () => { edit(() => { App.tile.okEnds = [...(App.tile.okEnds || []), { x: C.r3(is.E[0]), y: C.r3(is.E[1]) }]; }); ensureArrangement(); recheck(); });
+  on("ck-edit", () => {
+    const se = shapeEndAt(is.E);
+    setTool("select");
+    if (se) { App.sel = [se.s.id]; App.selOp = se.op; renderSide(); }
+    $("#hint-text").innerHTML = "<b>Selbst korrigieren:</b> Den markierten Endpunkt mit der Maus auf die andere Linie ziehen (er rastet ein). Danach unten auf „Erneut prüfen“.";
+    renderOverlay();
+    const b = $("#ck-edit"); b.textContent = "Erneut prüfen"; b.onclick = () => { ensureArrangement(); recheck(); };
+  });
+  on("ck-close", closeCheck);
+  on("ck-go", () => { const then = c.then; closeCheck(); then(); });
+  focusIssue(is);
+}
+function drawCheckOverlay() {
+  const c = App.check; if (!c || !c.issues[c.i]) return;
+  const is = c.issues[c.i], sw = { "vector-effect": "non-scaling-stroke" };
+  svgEl("path", { d: C.ptsToD(is.piece.pts), fill: "none", stroke: "var(--danger)", "stroke-width": 5, "stroke-opacity": .55, "stroke-linecap": "round", ...sw }, L.over);
+  svgEl("circle", { cx: is.E[0], cy: is.E[1], r: px(16), fill: "none", stroke: "var(--danger)", "stroke-width": 3, ...sw }, L.over);
+  if (is.kind === "gap") svgEl("path", { d: C.ptsToD([is.E, gapTarget(is)]), fill: "none", stroke: "var(--danger)", "stroke-width": 2, "stroke-dasharray": "4 3", ...sw }, L.over);
+}
+
 // ------------------------------------------------------------------ Seitenleiste
 function numField(label, key, min, max, step = 1, unit = "") {
   return `<label class="field"><span>${label}</span><input type="number" id="to-${key}" data-key="${key}" min="${min}" max="${max}" step="${step}" value="${App.to[key]}" aria-label="${label}${unit ? " in " + unit : ""}"></label>`;
@@ -1021,6 +1343,10 @@ function renderSide() {
   if (App.tool === "leaf") h += sec("Blatt", `<label class="sec"><span>Breite: <b id="leafW-v">${to.leafW} %</b></span><input type="range" id="to-leafW" data-key="leafW" min="10" max="110" value="${to.leafW}"></label>`);
   if (App.tool === "circle") h += sec("Kreis", `<div class="seg" role="group"><button data-opt="circleMode" data-val="kreis" aria-pressed="${to.circleMode === "kreis"}">Kreis</button><button data-opt="circleMode" data-val="oval" aria-pressed="${to.circleMode === "oval"}">Oval</button></div>`);
   if (App.tool === "rect") h += sec("Rechteck", `<label class="row"><input type="checkbox" id="to-rectCenter" ${to.rectCenter ? "checked" : ""}> Von der Mitte aus ziehen</label>`);
+  if (App.tool === "swing") h += sec("Schwung", `<p class="help">Für Ranken, Blätter und Blütenformen: Punkt für Punkt klicken und jedes Stück mit der Maus biegen.</p>
+      <div class="seg" role="group"><button data-opt="swingCorner" data-val="0" aria-pressed="${!to.swingCorner}">Fließend verbinden</button><button data-opt="swingCorner" data-val="1" aria-pressed="${to.swingCorner}">Mit Spitze verbinden</button></div>
+      <p class="help">„Mit Spitze“ macht an jedem Verbindungspunkt eine Ecke – gut für Blattspitzen. Tipp: Mit Symmetrie „Links ↔ rechts“ nur eine Blatthälfte zeichnen.</p>
+      <button class="btn primary" data-act="swingdone">Fertig</button>`);
   if (App.tool === "curve") h += sec("Kurve", `<p class="help">Art des nächsten Punktes:</p><div class="seg" role="group"><button data-opt="corner" data-val="0" aria-pressed="${!to.corner}">● rund</button><button data-opt="corner" data-val="1" aria-pressed="${to.corner}">■ eckig</button></div><p class="help">Mit gedrückter <span class="kbd">Umschalt</span>-Taste wird ein Punkt andersherum gesetzt.</p>`);
   if (App.tool === "brush") h += sec("Pinsel", `<label class="sec"><span>Stabilisator: <b id="stab-v">${to.stab}</b></span><input type="range" id="to-stab" data-key="stab" min="0" max="40" value="${to.stab}"></label><p class="help">Je höher, desto ruhiger wird die Linie. Die Linie läuft dem Mauszeiger dann wie an einer Schnur hinterher.</p>`);
   if (App.tool === "offset") h += sec("Parallele", numField("Abstand", "offset", 0.5, 60, 0.5, "mm") + `<label class="row"><input type="checkbox" id="to-offsetBoth" ${to.offsetBoth ? "checked" : ""}> Auf beiden Seiten</label><p class="help">Ideal für Doppellinien, Ränder und Bänder.</p>`);
@@ -1066,9 +1392,16 @@ function renderSide() {
       <button class="btn danger" data-act="bgdel">Vorlage entfernen</button>` :
     `<p class="help">Foto einer Fliese oder deine Papierzeichnung laden – sie liegt dann halb durchsichtig unter dem Zeichenbrett zum Nachzeichnen.</p><button class="btn primary" data-act="bgnew">Foto oder Zeichnung laden</button>`);
   // Fliese
-  h += sec("Fliese", `<label class="field"><span>Größe (mm)</span><select id="tile-size">${[100, 150, 200, 250, 300].map(v => `<option ${t.size === v ? "selected" : ""}>${v}</option>`).join("")}${[100, 150, 200, 250, 300].includes(t.size) ? "" : `<option selected>${t.size}</option>`}</select></label>
+  const tyNow = tileTypes(t);
+  h += sec("Fliese", `<label class="field" style="grid-template-columns:1fr"><span>Name</span><input id="side-name" value="${esc(t.name)}" style="padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:#1b1d20"></label>
+    <span>Verwendbar als</span>
+    <div class="row" style="gap:12px">${TYPES.map(([k, n]) => `<label class="row" style="gap:4px"><input type="checkbox" data-ty="${k}" ${tyNow.includes(k) ? "checked" : ""}> ${n}</label>`).join("")}</div>
+    <p class="help" style="margin:0">Eine Fliese kann mehrere Rollen haben – z. B. Ecke und Mitte (vier gedreht ergeben eine Rosette). Randfliesen: Rand liegt unten. Eckfliesen: Ecke liegt unten links.</p>
+    <label class="field"><span>Größe (mm)</span><select id="tile-size">${[100, 150, 200, 250, 300].map(v => `<option ${t.size === v ? "selected" : ""}>${v}</option>`).join("")}${[100, 150, 200, 250, 300].includes(t.size) ? "" : `<option selected>${t.size}</option>`}</select></label>
     <button class="btn" data-act="sym">Symmetrie: ${esc(C.GROUPS[t.sym].name)}</button>
-    <button class="btn danger" data-act="clear">Alles löschen …</button><div id="clear-confirm"></div>`);
+    <button class="btn" data-act="check">Linien prüfen (alles verbunden?)</button>
+    <button class="btn danger" data-act="clear">Alle Linien löschen …</button><div id="clear-confirm"></div>
+    <button class="btn danger" data-act="deltile">Diese Fliese löschen …</button><div id="deltile-confirm"></div>`);
   side.innerHTML = h;
   bindSide();
 }
@@ -1082,7 +1415,7 @@ function bindSide() {
     });
   });
   side.querySelectorAll("[data-opt]").forEach(b => b.addEventListener("click", () => {
-    const k = b.dataset.opt; App.to[k] = k === "corner" ? b.dataset.val === "1" : b.dataset.val; renderSide();
+    const k = b.dataset.opt; App.to[k] = (k === "corner" || k === "swingCorner") ? b.dataset.val === "1" : b.dataset.val; renderSide();
   }));
   side.querySelectorAll("[data-slot]").forEach(b => b.addEventListener("click", () => { App.to.slot = +b.dataset.slot; renderSide(); }));
   const chk = (id, key, re) => { const el = $("#" + id); if (el) el.addEventListener("change", () => { App.to[key] = el.checked; if (re) renderSide(); }); };
@@ -1094,6 +1427,8 @@ function bindSide() {
   const bs = $("#bg-show"); if (bs) bs.addEventListener("change", () => { App.tile.bgShow = bs.checked; renderAll(); scheduleSave(); });
   const bo = $("#bg-op"); if (bo) bo.addEventListener("input", () => { App.tile.bgOpacity = bo.value / 100; renderAll(); scheduleSave(); });
   const ts = $("#tile-size"); if (ts) ts.addEventListener("change", () => resizeTile(+ts.value));
+  const sn = $("#side-name"); if (sn) sn.addEventListener("change", () => { App.tile.name = sn.value.trim() || "Fliese"; syncTop(); scheduleSave(); });
+  side.querySelectorAll("[data-ty]").forEach(c => c.addEventListener("change", () => { toggleType(c.dataset.ty); renderSide(); }));
   side.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click", () => sideAction(b.dataset.act)));
 }
 function sideAction(a) {
@@ -1111,6 +1446,13 @@ function sideAction(a) {
     case "bgnew": window.openImport && openImport(); break;
     case "bgdel": removeBackground(); break;
     case "bgrot": rotateBackground(); break;
+    case "check": startLineCheck(null); break;
+    case "swingdone": if (App.st && Tools.swing) Tools.swing.finish(false); break;
+    case "deltile": {
+      $("#deltile-confirm").innerHTML = `<div class="row" style="margin-top:4px"><span class="help" style="flex:1">„${esc(App.tile.name)}“ endgültig aus der Bibliothek löschen?</span><button class="btn danger" id="deltile-yes">Ja, löschen</button></div>`;
+      $("#deltile-yes").onclick = async () => { const n = App.tile.name; await deleteTileById(App.tile.id); toast(`„${n}“ gelöscht`); };
+      break;
+    }
     case "clear": {
       $("#clear-confirm").innerHTML = `<div class="row" style="margin-top:4px"><span class="help" style="flex:1">Alle Linien dieser Fliese löschen?</span><button class="btn danger" id="clear-yes">Ja, löschen</button></div>`;
       $("#clear-yes").onclick = () => edit(() => { App.tile.shapes = []; App.tile.erasers = []; App.tile.fills = []; App.sel = []; });
@@ -1130,10 +1472,20 @@ function resizeTile(S) {
 }
 
 // ------------------------------------------------------------------ Kopfleiste
+function toggleType(k) {
+  const t = App.tile;
+  let ty = tileTypes(t).slice();
+  if (ty.includes(k)) { if (ty.length === 1) { toast("Mindestens eine Verwendung muss angehakt sein."); return; } ty = ty.filter(x => x !== k); }
+  else ty.push(k);
+  ty.sort((a, b) => ["mitte", "rand", "ecke"].indexOf(a) - ["mitte", "rand", "ecke"].indexOf(b));
+  edit(() => { t.types = ty; t.type = ty[0]; });
+  syncTop();
+}
 function syncTop() {
   const t = App.tile;
   $("#tile-name").value = t.name;
-  document.querySelectorAll("#tile-type button").forEach(b => b.setAttribute("aria-pressed", b.dataset.type === t.type));
+  const ty = tileTypes(t);
+  document.querySelectorAll("#tile-type button").forEach(b => { const on = ty.includes(b.dataset.type); b.setAttribute("aria-pressed", on); b.textContent = (on ? "✓ " : "") + TYPE_NAMES[b.dataset.type]; });
   $("#btn-sym").innerHTML = symIcon(t.sym, 22) + " Symmetrie: " + esc(C.GROUPS[t.sym].name);
 }
 function symIcon(g, size = 80) {
@@ -1185,18 +1537,24 @@ function buildPalettes() {
 function initUI() {
   try { const v = localStorage.getItem("fa-palette"); if (v !== null) App.palette = +v || 0; } catch (e) {}
   buildCanvas(); buildToolbar(); buildPalettes();
-  $("#tile-name").addEventListener("change", e => { App.tile.name = e.target.value.trim() || "Fliese"; scheduleSave(); });
-  document.querySelectorAll("#tile-type button").forEach(b => b.onclick = () => { edit(() => { App.tile.type = b.dataset.type; }); syncTop(); });
+  $("#tile-name").addEventListener("change", e => { App.tile.name = e.target.value.trim() || "Fliese"; renderSide(); scheduleSave(); });
+  document.querySelectorAll("#tile-type button").forEach(b => b.onclick = () => toggleType(b.dataset.type));
   $("#btn-sym").onclick = openSymmetry;
   $("#btn-undo").onclick = undo; $("#btn-redo").onclick = redo;
   $("#btn-zoom-in").onclick = () => zoomAt(1.25); $("#btn-zoom-out").onclick = () => zoomAt(0.8); $("#btn-fit").onclick = fitView;
   $("#opt-color").onchange = e => { App.opts.color = e.target.checked; renderAll(); };
   $("#opt-thick").onchange = e => { App.opts.thick = e.target.checked; renderLines(); };
   $("#opt-snap").onchange = e => { App.opts.snap = e.target.checked; };
-  $("#opt-grid").onchange = e => { App.opts.grid = +e.target.value; App.keyCache = null; renderAll(); };
+  try { const g = JSON.parse(localStorage.getItem("fa-grid") || "null"); if (g && g.x > 0 && g.y > 0) App.opts.grid = { ...App.opts.grid, ...g }; } catch (e) {}
+  updateGridLabel();
+  $("#btn-grid").onclick = e => openGridMenu(e.currentTarget);
+  $("#zoom-pct").onclick = e => openZoomMenu(e.currentTarget);
+  $("#zoom-range").addEventListener("input", e => setZoomPct(100 * Math.pow(2, +e.target.value / 100)));
   updateUndoButtons();
 }
 function loadTileIntoEditor(tile, bgData) {
+  if (App.check) closeCheck();
+  if (window.normalizeTile) normalizeTile(tile);
   App.tile = tile;
   // Jede Fliese merkt sich ihre eigene Farbpalette
   if (tile.palette === undefined || tile.palette === null || !PALETTES[tile.palette]) tile.palette = App.palette;

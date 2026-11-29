@@ -94,6 +94,14 @@ button { cursor: pointer; }
 #canvas.cur-cell { cursor: cell; }
 .stage-ctrl { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; }
 .stage-ctrl .btn { background: var(--panel); box-shadow: var(--shadow); }
+.zoombar { display: flex; align-items: center; gap: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 2px 4px; }
+.zoombar .zb { border: 0; background: transparent; font-weight: 700; font-size: 16px; min-width: 30px; height: 30px; border-radius: 6px; }
+.zoombar .zb:hover { background: var(--panel-2); }
+.zoombar .pct { font-size: 13px; min-width: 58px; font-variant-numeric: tabular-nums; }
+.zoombar .fit { font-size: 13px; font-weight: 600; padding: 0 8px; }
+.zoombar input[type=range] { width: 130px; }
+.grid-pop { width: 300px; padding: 12px; gap: 10px; }
+.grid-pop .field { grid-template-columns: 1fr 90px; }
 .stage-top { position: absolute; left: 12px; top: 10px; display: flex; gap: 6px; flex-wrap: wrap; pointer-events: none; }
 .stage-top > * { pointer-events: auto; }
 .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; box-shadow: var(--shadow); }
@@ -173,10 +181,11 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
       Fliesenatelier
     </div>
     <input id="tile-name" class="tile-name" value="" aria-label="Name der Fliese">
-    <div class="seg" role="group" aria-label="Art der Fliese" id="tile-type">
-      <button data-type="mitte" aria-pressed="true" title="Mittelfliese für die Fläche">Mitte</button>
-      <button data-type="rand" aria-pressed="false" title="Randfliese – der Rand liegt unten">Rand</button>
-      <button data-type="ecke" aria-pressed="false" title="Eckfliese – die Ecke liegt unten links">Ecke</button>
+    <span class="label-sm">Verwendbar als</span>
+    <div class="seg" role="group" aria-label="Verwendbar als (mehrere möglich)" id="tile-type">
+      <button data-type="mitte" aria-pressed="true" title="Als Mittelfliese verwendbar (an/aus)">Mitte</button>
+      <button data-type="rand" aria-pressed="false" title="Als Randfliese verwendbar – der Rand liegt unten (an/aus)">Rand</button>
+      <button data-type="ecke" aria-pressed="false" title="Als Eckfliese verwendbar – die Ecke liegt unten links (an/aus)">Ecke</button>
     </div>
     <button class="btn" id="btn-sym" title="Spiegelung und Drehung einstellen"></button>
     <button class="btn" id="btn-library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>Bibliothek</button>
@@ -199,9 +208,13 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
     <div class="stage-ctrl">
       <button class="btn" id="btn-undo" title="Rückgängig (Strg+Z)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg>Zurück</button>
       <button class="btn" id="btn-redo" title="Wiederholen (Strg+Y)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></svg>Vor</button>
-      <button class="btn" id="btn-zoom-out" title="Verkleinern">−</button>
-      <button class="btn" id="btn-zoom-in" title="Vergrößern">+</button>
-      <button class="btn" id="btn-fit" title="Ganze Fliese zeigen">Einpassen</button>
+      <div class="zoombar" role="group" aria-label="Zoom">
+        <button class="zb" id="btn-zoom-out" title="Verkleinern (Taste −)" aria-label="Verkleinern">−</button>
+        <input type="range" id="zoom-range" min="-200" max="500" step="1" value="0" aria-label="Zoomstufe">
+        <button class="zb pct" id="zoom-pct" title="Zoomstufe wählen">100 %</button>
+        <button class="zb" id="btn-zoom-in" title="Vergrößern (Taste +)" aria-label="Vergrößern">+</button>
+        <button class="zb fit" id="btn-fit" title="Ganze Fliese zeigen (Taste 0)">Einpassen</button>
+      </div>
     </div>
   </main>
 
@@ -210,11 +223,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
   <footer id="hint">
     <span id="hint-text"></span>
     <label class="row" style="gap:6px"><input type="checkbox" id="opt-snap" checked> Einrasten</label>
-    <label class="row" style="gap:6px">Raster
-      <select id="opt-grid" style="padding:3px 4px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:#1b1d20">
-        <option value="0">aus</option><option value="5">5 mm</option><option value="10" selected>10 mm</option><option value="12.5">12,5 mm</option><option value="25">25 mm</option>
-      </select>
-    </label>
+    <button class="btn" id="btn-grid" title="Raster einstellen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/><rect x="3" y="3" width="18" height="18" rx="1"/></svg><span id="grid-label">Raster</span></button>
     <span id="cursor-pos" class="label-sm" style="min-width:9em;text-align:right"></span>
   </footer>
 </div>

@@ -2,28 +2,14 @@
 "use strict";
 
 // ------------------------------------------------------------------ Speicher
+// Die Bibliothek liegt immer in diesem Browser (IndexedDB). Fliesen, die früher im
+// Claude-Konto lagen, werden beim Start einmalig hierher übernommen.
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej({ code: "timeout" }), ms))]);
 const Store = {
-  mode: "memory", db: null, uid: null, idb: null,
+  mode: "memory", idb: null,
   async init() {
-    try {
-      if (window.claude && typeof claude.use === "function") {
-        const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]);
-        if (db && user) {
-          const id = await user.id();
-          if (id) {
-            this.db = db; this.uid = id;
-            // Darf diese Person hier überhaupt speichern? (In fremden Konten meist nicht.)
-            try {
-              await withTimeout(this.tiles().doc("_probe").set({ t: Date.now() }), 8000);
-              await this.tiles().doc("_probe").delete().catch(() => {});
-              this.mode = "cloud";
-            } catch (e) { console.warn("Kein Schreibrecht im Claude-Konto", e); this.db = null; }
-          }
-        }
-      }
-    } catch (e) { console.warn(e); }
-    if (this.mode !== "cloud") await this.openIDB();
+    await this.openIDB();
+    await this.migrateFromClaude().catch(e => console.warn("Übernahme aus dem Claude-Konto", e));
   },
   async openIDB() {
     try {
@@ -36,91 +22,68 @@ const Store = {
     } catch (e) { this.idb = null; this.mode = "memory"; }
   },
   idbOp(store, mode, fn) {
+    if (!this.idb) return Promise.resolve(null);
     return new Promise((res, rej) => {
       const tx = this.idb.transaction(store, mode), st = tx.objectStore(store);
       const r = fn(st);
       tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error);
     });
   },
-  tiles() { return this.db.doc(`data/users/${this.uid}/store`).collection("tiles"); },
-  bgs() { return this.db.doc(`data/users/${this.uid}/store`).collection("bgs"); },
-  async localTiles() {
-    // Fliesen, die früher in diesem Browser gespeichert wurden (unabhängig vom aktuellen Modus)
-    try {
-      const db = await new Promise((res, rej) => {
-        const r = indexedDB.open("fliesenatelier", 1);
-        r.onupgradeneeded = () => { r.result.createObjectStore("tiles"); r.result.createObjectStore("bgs"); };
-        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-      });
-      return await new Promise((res, rej) => { const q = db.transaction("tiles", "readonly").objectStore("tiles").getAll(); q.onsuccess = () => res(q.result || []); q.onerror = () => rej(q.error); });
-    } catch (e) { return []; }
-  },
-  async fallback(err) {
-    console.warn("Speichern im Claude-Konto nicht möglich", err);
-    await this.openIDB();
-    toast("Im Claude-Konto kann hier nicht gespeichert werden – die Fliesen werden in diesem Browser gespeichert.", 5000);
-    mergeTiles(await this.localTiles());
-    for (const t of App.lib) await this.saveTile(t).catch(() => {});
-    setSaveState();
-  },
-  async listTiles() {
-    if (this.mode === "cloud") {
-      try {
-        const snap = await withTimeout(this.tiles().get(), 12000);
-        const cloud = snap.docs.filter(d => d.id !== "_probe").map(d => d.data()).filter(t => t && Array.isArray(t.shapes)).map(d => JSON.parse(JSON.stringify(d)));
-        // Fliesen, die vorher nur in diesem Browser lagen, ins Konto übernehmen
-        const local = await this.localTiles();
-        for (const t of local) {
-          const c = cloud.find(x => x.id === t.id);
-          if (!c || (t.updated || 0) > (c.updated || 0)) {
-            if (c) cloud.splice(cloud.indexOf(c), 1);
-            cloud.push(t); this.saveTile(t).catch(() => {});
-          }
-        }
-        return cloud;
-      }
-      catch (e) { await this.openIDB(); toast("Die gespeicherten Fliesen sind gerade nicht erreichbar – es wird lokal weitergearbeitet.", 5000); }
+  async migrateFromClaude() {
+    if (!(window.claude && typeof claude.use === "function") || !this.idb) return;
+    const [db, user] = await withTimeout(Promise.all([claude.use("db"), claude.use("user")]), 12000);
+    if (!db || !user) return;
+    const uid = await user.id();
+    if (!uid) return;
+    const base = db.doc(`data/users/${uid}/store`);
+    const snap = await withTimeout(base.collection("tiles").get(), 12000);
+    const local = (await this.idbOp("tiles", "readonly", st => st.getAll())) || [];
+    let n = 0;
+    for (const d of snap.docs) {
+      const t = d.data();
+      if (!t || !Array.isArray(t.shapes) || d.id === "_probe") continue;
+      const have = local.find(x => x.id === t.id);
+      if (have && (have.updated || 0) >= (t.updated || 0)) continue;
+      await this.idbOp("tiles", "readwrite", st => st.put(JSON.parse(JSON.stringify(t)), t.id));
+      try { const b = await withTimeout(base.collection("bgs").doc(t.id).get(), 8000); if (b.exists && b.data().data) await this.saveBg(t.id, b.data().data); } catch (e) {}
+      n++;
     }
-    if (this.mode === "local") return (await this.idbOp("tiles", "readonly", st => st.getAll())) || [];
-    return [];
+    if (n) toast(`${n} Fliese(n) aus dem Claude-Konto in die Bibliothek übernommen.`, 5000);
   },
+  async listTiles() { return ((await this.idbOp("tiles", "readonly", st => st.getAll())) || []).filter(t => t && Array.isArray(t.shapes)); },
   async saveTile(t) {
     const doc = JSON.parse(JSON.stringify(t));
-    if (JSON.stringify(doc).length > 240000) delete doc.render;
-    if (this.mode === "cloud") {
-      try { await this.tiles().doc(t.id).set(doc); return; }
-      catch (e) { if (["invalid_argument", "not_granted", "revoked", "capability_disabled", "quota_exceeded"].includes(e.code)) { await this.fallback(e); } else throw e; }
-    }
-    if (this.mode === "local") await this.idbOp("tiles", "readwrite", st => st.put(doc, t.id));
+    await this.idbOp("tiles", "readwrite", st => st.put(doc, t.id));
   },
   async deleteTile(id) {
-    if (this.mode === "cloud") { await this.tiles().doc(id).delete().catch(() => {}); await this.bgs().doc(id).delete().catch(() => {}); return; }
-    if (this.mode === "local") { await this.idbOp("tiles", "readwrite", st => st.delete(id)); await this.idbOp("bgs", "readwrite", st => st.delete(id)); }
+    await this.idbOp("tiles", "readwrite", st => st.delete(id));
+    await this.idbOp("bgs", "readwrite", st => st.delete(id));
+  },
+  async clearAll() {
+    await this.idbOp("tiles", "readwrite", st => st.clear());
+    await this.idbOp("bgs", "readwrite", st => st.clear());
   },
   async getBg(id) {
-    try {
-      if (this.mode === "cloud") { const d = await withTimeout(this.bgs().doc(id).get(), 10000); return d.exists ? d.data().data : null; }
-      if (this.mode === "local") { const v = await this.idbOp("bgs", "readonly", st => st.get(id)); return v || null; }
-    } catch (e) { console.warn(e); }
-    return null;
+    try { return (await this.idbOp("bgs", "readonly", st => st.get(id))) || null; } catch (e) { return null; }
   },
   async saveBg(id, data) {
-    if (this.mode === "cloud") {
-      try { if (data) await this.bgs().doc(id).set({ data }); else await this.bgs().doc(id).delete(); return; }
-      catch (e) { if (["invalid_argument", "not_granted", "revoked", "quota_exceeded"].includes(e.code)) await this.fallback(e); else throw e; }
-    }
-    if (this.mode === "local") await this.idbOp("bgs", "readwrite", st => data ? st.put(data, id) : st.delete(id));
+    await this.idbOp("bgs", "readwrite", st => data ? st.put(data, id) : st.delete(id));
   },
 };
 window.Store = Store;
 App.lib = [];
-function mergeTiles(list) {
-  for (const t of list) {
-    if (!t || !Array.isArray(t.shapes)) continue;
-    const i = App.lib.findIndex(x => x.id === t.id);
-    if (i < 0) App.lib.push(t);
-    else if ((t.updated || 0) > (App.lib[i].updated || 0) && App.lib[i] !== App.tile) App.lib[i] = t;
-  }
+
+// Fliesentypen: eine Fliese kann mehrere Rollen haben (z. B. Mitte und Ecke)
+const TYPES = [["mitte", "Mitte"], ["rand", "Rand"], ["ecke", "Ecke"]];
+function tileTypes(t) {
+  let ty = Array.isArray(t.types) ? t.types.filter(x => TYPE_NAMES[x]) : null;
+  if (!ty || !ty.length) ty = [TYPE_NAMES[t.type] ? t.type : "mitte"];
+  return ty;
+}
+function normalizeTile(t) {
+  t.types = tileTypes(t);
+  t.type = t.types[0];
+  return t;
 }
 
 function setSaveState(state) {
@@ -129,8 +92,7 @@ function setSaveState(state) {
   if (state === "busy") { el.classList.add("busy"); tx.textContent = "Änderung wird gespeichert …"; return; }
   if (state === "error") { el.classList.add("warn"); tx.textContent = "Nicht gespeichert – bitte als Datei sichern"; return; }
   const zeit = new Date().toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
-  if (Store.mode === "cloud") tx.textContent = `Automatisch gespeichert (${zeit}, Claude-Konto)`;
-  else if (Store.mode === "local") { tx.textContent = `Automatisch gespeichert (${zeit}, in diesem Browser)`; }
+  if (Store.mode === "local") tx.textContent = `Automatisch gespeichert (${zeit})`;
   else { el.classList.add("warn"); tx.textContent = "Nur vorübergehend – bitte sichern"; }
 }
 
@@ -180,78 +142,85 @@ async function openTile(id) {
   const t = App.lib.find(x => x.id === id);
   if (!t) return;
   const bg = await Store.getBg(id);
-  loadTileIntoEditor(JSON.parse(JSON.stringify(t)), bg);
+  loadTileIntoEditor(normalizeTile(JSON.parse(JSON.stringify(t))), bg);
   setTool("select");
   try { localStorage.setItem("fa-last", id); } catch (e) {}
 }
-async function createTile(type) {
+async function createTile() {
   await saveCurrent();
-  const names = { mitte: "Neue Mittelfliese", rand: "Neue Randfliese", ecke: "Neue Eckfliese" };
-  const t = newTile(type, names[type]);
+  const n = App.lib.filter(t => /^Neue Fliese/.test(t.name)).length;
+  const t = newTile("mitte", n ? `Neue Fliese ${n + 1}` : "Neue Fliese");
   App.lib.push(t);
   loadTileIntoEditor(t, null);
   setTool("select");
   await saveCurrent();
   return t;
 }
-function openLibrary() {
-  const groups = { mitte: "Mittelfliesen", rand: "Randfliesen", ecke: "Eckfliesen" };
+async function deleteTileById(id) {
+  await Store.deleteTile(id);
+  App.lib = App.lib.filter(t => t.id !== id);
+  if (App.tile.id === id) {
+    const next = App.lib.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+    if (next) { const bg = await Store.getBg(next.id); loadTileIntoEditor(normalizeTile(JSON.parse(JSON.stringify(next))), bg); }
+    else { const t = newTile("mitte"); App.lib.push(t); loadTileIntoEditor(t, null); await saveCurrent(); }
+  }
+}
+App.libFilter = "alle";
+function lastBackupText() {
+  let ts = 0; try { ts = +localStorage.getItem("fa-backup") || 0; } catch (e) {}
+  if (!ts) return "Noch kein Backup gespeichert.";
+  const days = Math.floor((Date.now() - ts) / 864e5);
+  return "Letztes Backup: " + (days <= 0 ? "heute" : days === 1 ? "gestern" : `vor ${days} Tagen`) + ".";
+}
+async function openLibrary() {
+  await saveCurrent();
   const fmtDate = ts => new Date(ts || Date.now()).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
-  let body = "";
-  for (const k of ["mitte", "rand", "ecke"]) {
-    const list = App.lib.filter(t => t.type === k).sort((a, b) => (b.updated || 0) - (a.updated || 0));
-    body += `<h3 class="lib-section label-sm">${groups[k]} (${list.length})</h3>`;
-    body += list.length ? `<div class="lib-grid">${list.map(t => `
+  const f = App.libFilter;
+  const count = k => k === "alle" ? App.lib.length : App.lib.filter(t => tileTypes(t).includes(k)).length;
+  const list = App.lib.filter(t => f === "alle" || tileTypes(t).includes(f)).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const tabs = [["alle", "Alle"], ...TYPES].map(([k, n]) => `<button data-filter="${k}" aria-pressed="${k === f}">${n} (${count(k)})</button>`).join("");
+  const cards = list.length ? `<div class="lib-grid">${list.map(t => `
       <div class="lib-card ${t.id === App.tile.id ? "current" : ""}" data-id="${t.id}" role="button" tabindex="0" aria-label="${esc(t.name)} öffnen">
         ${thumb(t)}
         <span class="name">${esc(t.name)}</span>
+        <div class="row" style="gap:3px">${tileTypes(t).map(k => `<span class="badge">${TYPE_NAMES[k]}</span>`).join("")}</div>
         <span class="help">${fmtDate(t.updated)}${t.id === App.tile.id ? " · geöffnet" : ""}</span>
         <div class="row" style="gap:4px"><button class="btn" data-dup="${t.id}" style="padding:3px 8px">Kopie</button><button class="btn danger" data-del="${t.id}" style="padding:3px 8px">Löschen</button></div>
-      </div>`).join("")}</div>` : `<p class="help">Noch keine ${groups[k]}.</p>`;
-  }
-  const where = Store.mode === "cloud" ? "Deine Fliesen werden automatisch in deinem Claude-Konto gespeichert." :
-    Store.mode === "local" ? "Deine Fliesen werden in diesem Browser gespeichert. Sichere die Bibliothek ab und zu als Datei auf deinem PC." :
-      "Speichern ist hier nicht möglich – sichere die Bibliothek als Datei.";
+      </div>`).join("")}</div>` : `<p class="help">In dieser Kategorie gibt es noch keine Fliese. Die Kategorie stellst du bei jeder Fliese rechts unter „Fliese“ ein.</p>`;
   const d = openModal(`<header><h2>Bibliothek</h2><button class="btn" data-close>Schließen</button></header>
     <div class="body">
-      <div class="row" style="margin-bottom:6px">
-        <button class="btn primary" data-new="mitte">+ Mittelfliese</button>
-        <button class="btn primary" data-new="rand">+ Randfliese</button>
-        <button class="btn primary" data-new="ecke">+ Eckfliese</button>
-        <button class="btn" id="lib-photo">+ Neue Fliese aus Foto</button>
+      <div class="row" style="margin-bottom:10px">
+        <button class="btn primary" id="lib-new">+ Neue Fliese (leer)</button>
+        <button class="btn primary" id="lib-photo">+ Neue Fliese aus Foto</button>
+        <span class="spacer"></span>
+        <div class="seg" role="group" aria-label="Kategorie">${tabs}</div>
       </div>
-      ${body}
+      ${cards}
     </div>
-    <footer><span class="help" style="flex:1;align-self:center">${where}</span>
-      <button class="btn" id="lib-load">Datei laden …</button>
-      <button class="btn" id="lib-save">Bibliothek als Datei sichern</button></footer>`, { width: "980px", height: "86vh" });
+    <footer><span class="help" style="flex:1;align-self:center">Alle Fliesen werden automatisch in diesem Browser gespeichert. ${lastBackupText()}</span>
+      <button class="btn" id="lib-load">Backup laden …</button>
+      <button class="btn primary" id="lib-save">Backup speichern</button></footer>`, { width: "1000px", height: "86vh" });
+  d.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { App.libFilter = b.dataset.filter; openLibrary(); });
   d.querySelectorAll(".lib-card").forEach(c => {
     const open = () => { closeModal(); openTile(c.dataset.id); };
     c.addEventListener("click", e => { if (!e.target.closest("button")) open(); });
     c.addEventListener("keydown", e => { if (e.key === "Enter") open(); });
   });
-  d.querySelectorAll("[data-new]").forEach(b => b.onclick = () => { closeModal(); createTile(b.dataset.new); });
+  $("#lib-new").onclick = () => { closeModal(); createTile(); };
   d.querySelectorAll("[data-dup]").forEach(b => b.onclick = async () => {
-    await saveCurrent();
     const src = App.lib.find(t => t.id === b.dataset.dup);
-    const copy = { ...JSON.parse(JSON.stringify(src)), id: Core.uid("t"), name: src.name + " (Kopie)", updated: Date.now(), created: Date.now() };
+    const copy = normalizeTile({ ...JSON.parse(JSON.stringify(src)), id: Core.uid("t"), name: src.name + " (Kopie)", updated: Date.now(), created: Date.now() });
     App.lib.push(copy); await Store.saveTile(copy);
     const bg = await Store.getBg(src.id); if (bg) await Store.saveBg(copy.id, bg);
     openLibrary();
   });
   d.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
-    if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Wirklich?"; return; }
-    const id = b.dataset.del;
-    await Store.deleteTile(id);
-    App.lib = App.lib.filter(t => t.id !== id);
-    if (App.tile.id === id) {
-      const next = App.lib[0];
-      if (next) { const bg = await Store.getBg(next.id); loadTileIntoEditor(JSON.parse(JSON.stringify(next)), bg); }
-      else { const t = newTile("mitte"); App.lib.push(t); loadTileIntoEditor(t, null); await saveCurrent(); }
-    }
+    if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Wirklich löschen?"; b.classList.add("primary"); return; }
+    await deleteTileById(b.dataset.del);
+    toast("Fliese gelöscht");
     openLibrary();
   });
-  $("#lib-photo").onclick = async () => { closeModal(); await createTile("mitte"); openImport(); };
+  $("#lib-photo").onclick = async () => { closeModal(); await createTile(); openImport(); };
   $("#lib-save").onclick = exportLibrary;
   $("#lib-load").onclick = () => $("#file-json").click();
 }
@@ -261,29 +230,48 @@ async function exportLibrary() {
   for (const t of App.lib) { const b = await Store.getBg(t.id); if (b) bgs[t.id] = b; }
   const data = JSON.stringify({ format: "fliesenatelier-bibliothek/1", saved: new Date().toISOString(), tiles: App.lib, bgs });
   const date = new Date().toISOString().slice(0, 10);
-  await saveFile(`Fliesen-Bibliothek ${date}.json`, new Blob([data], { type: "application/json" }));
+  const ok = await saveFile(`Fliesen-Backup ${date}.json`, new Blob([data], { type: "application/json" }));
+  if (ok) { try { localStorage.setItem("fa-backup", Date.now()); } catch (e) {} if (!$("#modal").hidden) openLibrary(); }
+}
+async function importTiles(tiles, bgs, replace) {
+  if (replace) { await Store.clearAll(); App.lib = []; }
+  let n = 0;
+  for (const t of tiles) {
+    if (!t || !Array.isArray(t.shapes)) continue;
+    const exists = App.lib.some(x => x.id === t.id);
+    const nt = normalizeTile({ ...JSON.parse(JSON.stringify(t)), id: exists ? Core.uid("t") : t.id });
+    App.lib.push(nt); await Store.saveTile(nt);
+    if (bgs[t.id]) await Store.saveBg(nt.id, bgs[t.id]);
+    n++;
+  }
+  if (replace || !App.lib.some(t => t.id === App.tile.id)) {
+    const first = App.lib.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
+    if (first) loadTileIntoEditor(normalizeTile(JSON.parse(JSON.stringify(first))), await Store.getBg(first.id));
+  }
+  return n;
 }
 $("#file-json").addEventListener("change", async e => {
   const f = e.target.files[0]; e.target.value = "";
   if (!f) return;
+  let tiles = [], bgs = {}, saved = null;
   try {
     const data = JSON.parse(await f.text());
-    let tiles = [], bgs = {};
-    if (data.format === "fliesenatelier-bibliothek/1") { tiles = data.tiles; bgs = data.bgs || {}; }
+    if (data.format === "fliesenatelier-bibliothek/1") { tiles = data.tiles || []; bgs = data.bgs || {}; saved = data.saved; }
     else if (data.format === "fliesenatelier/1") { tiles = [data.tile]; if (data.bg) bgs[data.tile.id] = data.bg; }
     else throw new Error("Unbekanntes Format");
-    let n = 0;
-    for (const t of tiles) {
-      if (!t || !Array.isArray(t.shapes)) continue;
-      const exists = App.lib.some(x => x.id === t.id);
-      const nt = { ...t, id: exists ? Core.uid("t") : t.id };
-      App.lib.push(nt); await Store.saveTile(nt);
-      if (bgs[t.id]) await Store.saveBg(nt.id, bgs[t.id]);
-      n++;
-    }
-    toast(`${n} Fliese(n) geladen`);
-    if (!$("#modal").hidden) openLibrary();
-  } catch (err) { toast("Die Datei konnte nicht gelesen werden. Ist es eine Fliesenatelier-Datei?", 4500); }
+  } catch (err) { toast("Die Datei konnte nicht gelesen werden. Ist es ein Backup aus dem Fliesenatelier?", 4500); return; }
+  const when = saved ? new Date(saved).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }) : "unbekannt";
+  const d = openModal(`<header><h2>Backup laden</h2><button class="btn" data-close>Abbrechen</button></header>
+    <div class="body"><p style="margin-top:0">Backup vom <b>${esc(when)}</b> mit <b>${tiles.length} Fliese(n)</b>.</p>
+    <p class="help">Die Bibliothek enthält gerade ${App.lib.length} Fliese(n).</p>
+    <div class="sec">
+      <button class="btn primary" id="imp-replace">Bibliothek durch das Backup ersetzen</button>
+      <span class="help">Danach ist genau der Stand aus dem Backup da. Fliesen, die nicht im Backup sind, werden entfernt.</span>
+      <button class="btn" id="imp-add">Zur Bibliothek hinzufügen</button>
+      <span class="help">Die vorhandenen Fliesen bleiben, die aus dem Backup kommen dazu.</span>
+    </div></div>`, { width: "560px" });
+  $("#imp-replace").onclick = async () => { closeModal(); const n = await importTiles(tiles, bgs, true); toast(`Bibliothek wiederhergestellt: ${n} Fliese(n)`); openLibrary(); };
+  $("#imp-add").onclick = async () => { closeModal(); const n = await importTiles(tiles, bgs, false); toast(`${n} Fliese(n) hinzugefügt`); openLibrary(); };
 });
 
 // ------------------------------------------------------------------ Boden-Vorschau
@@ -293,9 +281,9 @@ async function openFloor() {
   ensureArrangement();
   App.tile.render = makeRender(App.arr);
   const i = App.lib.findIndex(x => x.id === App.tile.id); if (i >= 0) App.lib[i] = App.tile; else App.lib.push(App.tile);
-  const by = k => App.lib.filter(t => t.type === k);
+  const by = k => App.lib.filter(t => tileTypes(t).includes(k));
   if (!floorCfg.mid || !App.lib.some(t => t.id === floorCfg.mid)) floorCfg.mid = (by("mitte")[0] || App.lib[0] || {}).id;
-  if (App.tile.type === "mitte") floorCfg.mid = floorCfg.mid || App.tile.id;
+  if (tileTypes(App.tile).includes("mitte")) floorCfg.mid = floorCfg.mid || App.tile.id;
   const opt = (list, cur, none) => (none ? `<option value="">${none}</option>` : "") + list.map(t => `<option value="${t.id}" ${t.id === cur ? "selected" : ""}>${esc(t.name)}</option>`).join("");
   const d = openModal(`<header><h2>Boden-Vorschau</h2><button class="btn" id="floor-jpg">Als Bild speichern</button><button class="btn" data-close>Schließen</button></header>
     <div class="body" style="flex:1;display:flex;min-height:0"><div id="floor-wrap" style="flex:1">
@@ -442,7 +430,7 @@ async function exportPDF() {
   const arr = ensureArrangement(), t = App.tile, S = t.size, m = 15;
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ unit: "mm", format: [S + 2 * m, S + 2 * m + 12], orientation: "portrait", compress: true });
-  doc.setProperties({ title: t.name, subject: "Fliesenatelier – Trennlinien 1:1 in Millimetern", creator: "Fliesenatelier", keywords: `fliesenatelier;typ=${t.type};groesse=${S};symmetrie=${t.sym}` });
+  doc.setProperties({ title: t.name, subject: "Fliesenatelier – Trennlinien 1:1 in Millimetern", creator: "Fliesenatelier", keywords: `fliesenatelier;typ=${tileTypes(t).join(",")};groesse=${S};symmetrie=${t.sym}` });
   doc.setLineWidth(0.25); doc.setDrawColor(0, 0, 0); doc.setLineCap("round"); doc.setLineJoin("round");
   for (const pc of arr.pieces) {
     if (pc.frame) continue;
@@ -452,7 +440,7 @@ async function exportPDF() {
   }
   doc.setLineWidth(0.35); doc.rect(m, m, S, S, "S");
   doc.setFontSize(9); doc.setTextColor(60);
-  doc.text(`${t.name}  ·  ${TYPE_NAMES[t.type]}fliese  ·  ${S} × ${S} mm  ·  Maßstab 1:1  ·  Symmetrie: ${Core.GROUPS[t.sym].name}`, m, m + S + 8);
+  doc.text(`${t.name}  ·  ${tileTypes(t).map(k => TYPE_NAMES[k]).join("/")}fliese  ·  ${S} × ${S} mm  ·  Maßstab 1:1  ·  Symmetrie: ${Core.GROUPS[t.sym].name}`, m, m + S + 8);
   doc.addPage([S + 2 * m, S + 2 * m + 12], "portrait");
   const cv = tileCanvas(t, arr, 1600, true);
   doc.addImage(cv.toDataURL("image/jpeg", 0.88), "JPEG", m, m, S, S);
@@ -496,7 +484,12 @@ function openExportMenu(btn) {
     <button data-x="jpg">JPG – Bild in Farbe<small>Zum Zeigen und Verschicken</small></button>
     <button data-x="json">Fliese als Sicherungsdatei<small>Mit Vorlage, zum späteren Weiterbearbeiten</small></button>`;
   document.body.appendChild(m);
-  m.querySelectorAll("[data-x]").forEach(b => b.onclick = () => { closeMenu(); ({ pdf: exportPDF, svg: exportSVG, jpg: exportJPG, json: exportTileJSON })[b.dataset.x](); });
+  m.querySelectorAll("[data-x]").forEach(b => b.onclick = () => {
+    closeMenu();
+    const x = b.dataset.x;
+    if (x === "pdf" || x === "svg") startLineCheck(x === "pdf" ? exportPDF : exportSVG); // vorher prüfen, ob alle Linien verbunden sind
+    else ({ jpg: exportJPG, json: exportTileJSON })[x]();
+  });
   setTimeout(() => document.addEventListener("pointerdown", menuAway), 0);
 }
 function menuAway(e) { if (!e.target.closest("#export-menu")) closeMenu(); }
@@ -713,6 +706,12 @@ async function rotateBackground() {
   await Store.init();
   let lib = [];
   try { lib = await Store.listTiles(); } catch (e) { console.warn(e); }
+  // Bestehende Fliesen übernehmen: fehlende Typ-Angaben ergänzen (Standard: wie bisher, sonst Mitte)
+  for (const t of lib) {
+    const had = Array.isArray(t.types) && t.types.length;
+    normalizeTile(t);
+    if (!had) await Store.saveTile(t).catch(() => {});
+  }
   App.lib = lib;
   if (!lib.length) {
     App.lib = [startTile];
@@ -722,7 +721,7 @@ async function rotateBackground() {
     try { last = localStorage.getItem("fa-last"); } catch (e) {}
     const pick = lib.find(t => t.id === last) || lib.slice().sort((a, b) => (b.updated || 0) - (a.updated || 0))[0];
     const bg = await Store.getBg(pick.id);
-    loadTileIntoEditor(JSON.parse(JSON.stringify(pick)), bg);
+    loadTileIntoEditor(normalizeTile(JSON.parse(JSON.stringify(pick))), bg);
     setTool("select");
   }
   setSaveState();
