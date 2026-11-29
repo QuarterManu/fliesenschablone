@@ -82,7 +82,7 @@ const TOOLS = [
 ];
 
 const HINTS = {
-  select: "<b>Auswählen:</b> Form anklicken, dann ziehen zum Verschieben. Ecken des Rahmens = Größe, runder Griff = drehen. Punkte ziehen = Form ändern, Doppelklick auf Punkt = rund/eckig, Doppelklick auf Linie = Punkt einfügen. Leere Fläche ziehen = Ansicht verschieben.",
+  select: "<b>Auswählen:</b> Form anklicken, dann ziehen zum Verschieben. Ecken des Rahmens = Größe, runder Griff = drehen. Punkte ziehen = Form ändern, Doppelklick auf Punkt = rund/eckig, Doppelklick auf Linie = Punkt einfügen. Auf leerer Fläche Rahmen ziehen = mehrere markieren (Umschalt = dazu). Rechte Maustaste gedrückt halten = Ansicht verschieben. Alt beim Ziehen = ohne Einrasten.",
   line: "<b>Linie:</b> Anfang anklicken und bis zum Ende ziehen – oder zweimal klicken. <span class='kbd'>Umschalt</span> = in 15°-Schritten.",
   curve: "<b>Kurve:</b> Punkt für Punkt anklicken. Ersten Punkt anklicken = schließen. Doppelklick oder <span class='kbd'>Enter</span> = fertig, <span class='kbd'>Rücktaste</span> = letzten Punkt weg.",
   swing: "<b>Schwung:</b> 1. Anfang klicken, 2. Ende klicken, 3. Maus zur Seite bewegen – die Linie biegt sich mit – und klicken. Danach gleich zum nächsten Punkt weiterklicken. Fertig: <span class='kbd'>Enter</span>, rechte Maustaste oder letzten Punkt nochmals anklicken. Ersten Punkt anklicken = schließen.",
@@ -330,6 +330,10 @@ function renderOverlay() {
   if (st && st.points) for (const p of st.points) svgEl("circle", { cx: p[0], cy: p[1], r: px(4), fill: "var(--paper)", stroke: "var(--accent)", "stroke-width": 2, ...sw }, L.over);
   if (st && st.center) svgEl("circle", { cx: st.center[0], cy: st.center[1], r: px(5), fill: "var(--accent)" }, L.over);
   if (st && st.guide) svgEl("path", { d: C.ptsToD(st.guide), fill: "none", stroke: "var(--accent)", "stroke-dasharray": "3 3", ...sw }, L.over);
+  if (st && st.mode === "box" && st.moved) {
+    const x0 = Math.min(st.a[0], st.b[0]), y0 = Math.min(st.a[1], st.b[1]);
+    svgEl("rect", { x: x0, y: y0, width: Math.abs(st.b[0] - st.a[0]), height: Math.abs(st.b[1] - st.a[1]), fill: "var(--sel)", "fill-opacity": .08, stroke: "var(--sel)", "stroke-dasharray": "4 3", ...sw }, L.over);
+  }
   drawCheckOverlay();
   // Einrastpunkt
   if (App.snapMark) {
@@ -549,7 +553,7 @@ function setTool(id) {
   if (["merge", "cut", "fill"].includes(id)) ensureArrangement();
   renderSide(); renderOverlay();
 }
-function cancelAction() { App.st = null; App.snapMark = null; App.hover = null; closePopover(); renderOverlay(); }
+function cancelAction() { if (App.placing) confirmPlacing(); App.st = null; App.snapMark = null; App.hover = null; closePopover(); renderOverlay(); }
 
 function shapeFromDrag(tool, a, b, shift) {
   const to = App.to;
@@ -579,10 +583,112 @@ function defaultShape(tool, p) {
   if (tool === "leaf") return C.leaf([p[0], p[1] - r], [p[0], p[1] + r], App.to.leafW);
 }
 
+// ------------------------------------------------------------------ Verschieben mit Einrasten an Punkten
+// Beim Verschieben rastet nicht der Mauszeiger ein, sondern ein Punkt der Auswahl
+// (Ecke, Endpunkt, Mittelpunkt) an Punkten der übrigen Zeichnung, an Linien oder am Raster.
+function beginMove(p) {
+  ensureArrangement();
+  const t = App.tile, S = t.size, sel = selectedShapes(), ids = new Set(sel.map(s => s.id));
+  const selLines = [];
+  for (const s of sel) for (const im of allImages(s)) selLines.push(...C.flatten(im.s, 0.5));
+  const onSel = q => selLines.some(pl => C.distToPolyline(q, pl)[0] < 0.05);
+  const targets = [];
+  const add = (q, label) => targets.push({ p: q, label });
+  [[0, 0], [S, 0], [S, S], [0, S]].forEach(q => add(q, "Ecke"));
+  add([S / 2, S / 2], "Mitte");
+  [[S / 2, 0], [S, S / 2], [S / 2, S], [0, S / 2]].forEach(q => add(q, "Kantenmitte"));
+  for (const s of t.shapes) {
+    if (ids.has(s.id)) continue;
+    for (const im of allImages(s)) C.keyPoints(im.s).forEach((q, i) => add(q, (s.t === "ellipse" || s.t === "arc") && i === 0 ? "Mittelpunkt" : "Punkt"));
+  }
+  if (App.arr) for (const n of App.arr.nodes) if (!onSel(n)) add(n, "Schnittpunkt");
+  // Linien der übrigen Formen (inkl. Rahmen) zum Andocken
+  const lines = [[[0, 0], [S, 0], [S, S], [0, S], [0, 0]]];
+  for (const s of t.shapes) if (!ids.has(s.id)) for (const im of allImages(s)) lines.push(...C.flatten(im.s, 0.5));
+  // Punkte der Auswahl (in sichtbaren Koordinaten der gewählten Instanz)
+  const anchors = [];
+  for (const s of sel) C.keyPoints(viewShape(s)).forEach(q => anchors.push(q));
+  const b = selBox(sel);
+  anchors.push([b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]);
+  // Bezugspunkt fürs Raster: der Punkt der Auswahl, der dem Griff am nächsten liegt
+  let ref = anchors[0] || p;
+  for (const a of anchors) if (C.dist(a, p) < C.dist(ref, p)) ref = a;
+  App.snapMark = null;
+  return { mode: "move", start: p, orig: JSON.parse(JSON.stringify(sel)), moved: false, targets, lines, anchors, ref };
+}
+function moveSelectionTo(st, p, e) {
+  let d = [p[0] - st.start[0], p[1] - st.start[1]];
+  App.snapMark = null;
+  if (App.opts.snap && !(e && e.altKey)) {
+    const tol = px(11);
+    let best = null;
+    for (const a of st.anchors) {
+      const q = [a[0] + d[0], a[1] + d[1]];
+      for (const k of st.targets) { const dd = C.dist(q, k.p); if (dd < tol && (!best || dd < best.dd)) best = { dd, corr: [k.p[0] - q[0], k.p[1] - q[1]], p: k.p, label: k.label }; }
+    }
+    if (!best && App.opts.grid.on) {
+      const G = App.opts.grid, S = App.tile.size, o = G.center ? S / 2 : 0;
+      const q = [st.ref[0] + d[0], st.ref[1] + d[1]];
+      const g = [o + Math.round((q[0] - o) / G.x) * G.x, o + Math.round((q[1] - o) / G.y) * G.y];
+      best = { corr: [g[0] - q[0], g[1] - q[1]], p: g, label: "Raster" };
+    }
+    if (!best) {
+      let bd = tol * 0.7;
+      for (const a of st.anchors) {
+        const q = [a[0] + d[0], a[1] + d[1]];
+        for (const pl of st.lines) { const [dd, r] = C.distToPolyline(q, pl); if (dd < bd) { bd = dd; best = { corr: [r[0] - q[0], r[1] - q[1]], p: r, label: "auf Linie" }; } }
+      }
+    }
+    if (best) { d = [d[0] + best.corr[0], d[1] + best.corr[1]]; App.snapMark = { p: best.p, label: best.label }; }
+  }
+  st.moved = true;
+  const dv = C.opApplyVec(C.opInverse(App.selOp), d);
+  for (const o of st.orig) { const i = App.tile.shapes.findIndex(q => q.id === o.id); if (i >= 0) App.tile.shapes[i] = C.moveShape(o, dv[0], dv[1]); }
+  App.arrDirty = true; App.keyCache = null; flatCache = new WeakMap();
+  renderLines(); renderFaces(); renderOverlay();
+}
+// Rahmen aufziehen: alle Formen, die der Rahmen berührt
+function segHitsBox(a, b, x0, y0, x1, y1) {
+  let t0 = 0, t1 = 1; const dx = b[0] - a[0], dy = b[1] - a[1];
+  for (const [pp, q] of [[-dx, a[0] - x0], [dx, x1 - a[0]], [-dy, a[1] - y0], [dy, y1 - a[1]]]) {
+    if (Math.abs(pp) < 1e-12) { if (q < 0) return false; continue; }
+    const r = q / pp;
+    if (pp < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; }
+  }
+  return true;
+}
+function boxSelect(st) {
+  if (!st.moved) { App.sel = st.base.slice(); return; }
+  const x0 = Math.min(st.a[0], st.b[0]), x1 = Math.max(st.a[0], st.b[0]), y0 = Math.min(st.a[1], st.b[1]), y1 = Math.max(st.a[1], st.b[1]);
+  const ids = new Set(st.base); let op = null;
+  for (const s of App.tile.shapes) {
+    if (ids.has(s.id)) continue;
+    let hit = null;
+    for (const im of imagePolys(s)) {
+      for (const pl of im.pls) { for (let i = 0; i + 1 < pl.length && !hit; i++) if (segHitsBox(pl[i], pl[i + 1], x0, y0, x1, y1)) hit = im; if (hit) break; }
+      if (hit) break;
+    }
+    if (hit) { ids.add(s.id); if (!op) op = hit.op; }
+  }
+  App.sel = [...ids];
+  if (op) App.selOp = op;
+  renderSide();
+}
+// Duplizieren: Kopie hängt an der Maus, bis sie mit einem Klick abgelegt wird
+function confirmPlacing() {
+  const pl = App.placing; if (!pl) return;
+  App.placing = null; App.snapMark = null;
+  $("#hint-text").innerHTML = HINTS[App.tool];
+  changed();
+  toast("Kopie abgelegt");
+}
+function cancelPlacing() { if (!App.placing) return; App.placing = null; App.snapMark = null; $("#hint-text").innerHTML = HINTS[App.tool]; undo(); }
+
 const Tools = {};
 // --- Auswählen
 Tools.select = {
   down(p, e) {
+    if (App.placing) { confirmPlacing(); return; }
     const hl = handleList(), tol = px(9);
     const h = hl.find(h => C.dist(h.p, p) < tol && h.k !== "scale" && h.k !== "rotate") || hl.find(h => C.dist(h.p, p) < tol);
     if (h) {
@@ -594,31 +700,24 @@ Tools.select = {
       if (e.shiftKey) { App.sel = App.sel.includes(hit.s.id) ? App.sel.filter(i => i !== hit.s.id) : [...App.sel, hit.s.id]; }
       else if (!App.sel.includes(hit.s.id)) App.sel = [hit.s.id];
       App.selOp = hit.op;
-      App.st = { mode: "move", start: snap(p, { exclude: k => false, noLine: true }), orig: JSON.parse(JSON.stringify(selectedShapes())), moved: false };
-      App.snapMark = null;
+      App.st = beginMove(p);
       renderSide(); renderOverlay();
       return;
     }
-    if (!e.shiftKey && App.sel.length) { App.sel = []; renderSide(); }
-    App.st = { mode: "pan", startClient: [e.clientX, e.clientY], v0: { ...App.view } };
-    svg.className.baseVal = "cur-grabbing";
+    // Leere Fläche: Rahmen aufziehen = mehrere Formen markieren
+    App.st = { mode: "box", a: p, b: p, add: e.shiftKey, base: e.shiftKey ? App.sel.slice() : [] };
     renderOverlay();
   },
   move(p, e) {
     const st = App.st, S = App.tile.size;
+    if (!st && App.placing) { if (!App.placing.start) { App.placing.start = p; return; } moveSelectionTo(App.placing, p, e); return; }
     if (!st) { const hit = hitShape(p); App.hover = hit ? { kind: "shape", shape: hit.s } : null; renderOverlay(); return; }
-    if (st.mode === "pan") {
-      App.view.cx = st.v0.cx - (e.clientX - st.startClient[0]) / App.view.scale;
-      App.view.cy = st.v0.cy - (e.clientY - st.startClient[1]) / App.view.scale;
-      applyView(); return;
-    }
+    if (st.mode === "box") { st.b = p; st.moved = C.dist(st.a, st.b) > px(4); boxSelect(st); renderOverlay(); return; }
     st.moved = true;
     const inv = C.opInverse(App.selOp);
     const replace = (list) => { for (const s of list) { const i = App.tile.shapes.findIndex(q => q.id === s.id); if (i >= 0) App.tile.shapes[i] = s; } };
     if (st.mode === "move") {
-      const q = snap(p, { noLine: true });
-      const dv = C.opApplyVec(inv, [q[0] - st.start[0], q[1] - st.start[1]]);
-      replace(st.orig.map(s => C.moveShape(s, dv[0], dv[1])));
+      moveSelectionTo(st, p, e); return;
     } else if (st.mode === "handle") {
       const h = st.h;
       if (h.k === "scale" || h.k === "rotate") {
@@ -659,7 +758,11 @@ Tools.select = {
   up() {
     const st = App.st; App.st = null;
     svg.className.baseVal = "cur-grab";
-    if (!st || st.mode === "pan") { renderOverlay(); return; }
+    if (st && st.mode === "box") {
+      if (!st.moved && !st.add) App.sel = [];
+      App.snapMark = null; renderSide(); renderOverlay(); return;
+    }
+    if (!st) { renderOverlay(); return; }
     if (!st.moved) { App.snapMark = null; renderOverlay(); return; }
     // Änderung übernehmen: Verlauf mit dem Zustand vor dem Ziehen
     const now = selectedShapes().map(s => JSON.parse(JSON.stringify(s)));
@@ -1072,7 +1175,7 @@ svg.addEventListener("pointerup", e => {
   if (panState) {
     const moved = Math.hypot(e.clientX - panState.start[0], e.clientY - panState.start[1]) > 4;
     panState = null; svg.className.baseVal = App.tool === "select" ? "cur-grab" : "cur-cross";
-    if (!moved && e.button === 2 && App.st && (App.tool === "swing" || App.tool === "curve")) Tools[App.tool].finish(false);
+    if (!moved && e.button === 2) rightClick();
     return;
   }
   if (!pointerDown) return;
@@ -1080,6 +1183,13 @@ svg.addEventListener("pointerup", e => {
   const T = Tools[App.tool];
   if (T && T.up) T.up(toMM(e), e);
 });
+// Rechtsklick (ohne Ziehen): Kopie ablegen bzw. laufende Linie/Form beenden
+function rightClick() {
+  if (App.placing) { confirmPlacing(); return; }
+  const T = Tools[App.tool];
+  if (App.st && T && T.finish) { T.finish(false); return; }
+  if (App.st) cancelAction();
+}
 svg.addEventListener("pointerleave", () => { if (!pointerDown) { App.snapMark = null; App.hover = null; renderOverlay(); } });
 svg.addEventListener("dblclick", e => { const T = Tools[App.tool]; if (T && T.dbl) T.dbl(toMM(e), e); });
 svg.addEventListener("contextmenu", e => e.preventDefault());
@@ -1092,7 +1202,7 @@ window.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") { e.preventDefault(); duplicateSel(); return; }
   if (!$("#modal").hidden) { if (e.key === "Escape") closeModal(); return; }
   if (e.key === " ") { App.space = true; svg.className.baseVal = "cur-grab"; e.preventDefault(); return; }
-  if (e.key === "Escape") { if (App.st) cancelAction(); else if (App.sel.length) { App.sel = []; renderSide(); renderOverlay(); } else setTool("select"); return; }
+  if (e.key === "Escape") { if (App.placing) cancelPlacing(); else if (App.st) cancelAction(); else if (App.sel.length) { App.sel = []; renderSide(); renderOverlay(); } else setTool("select"); return; }
   if (e.key === "Enter" && popoverEl) { $("#sm-ok").click(); return; }
   const T = Tools[App.tool];
   if (T && T.key && (e.key === "Enter" || e.key === "Backspace")) { e.preventDefault(); T.key(e.key); return; }
@@ -1113,9 +1223,14 @@ function deleteSel() {
   edit(() => { dropErasersOn(selectedShapes()); App.tile.shapes = App.tile.shapes.filter(s => !ids.has(s.id)); App.sel = []; });
 }
 function duplicateSel() {
+  if (App.placing) confirmPlacing();
   const sel = selectedShapes(); if (!sel.length) return;
-  const copies = sel.map(s => ({ ...C.moveShape(s, 10, 10), id: C.uid() }));
+  const off = C.opApplyVec(C.opInverse(App.selOp), [5, 5]);
+  const copies = sel.map(s => ({ ...C.moveShape(s, off[0], off[1]), id: C.uid() }));
   edit(() => { App.tile.shapes.push(...copies); App.sel = copies.map(s => s.id); });
+  if (App.tool !== "select") setTool("select");
+  App.placing = beginMove([0, 0]); App.placing.start = null;
+  $("#hint-text").innerHTML = "<b>Kopie verschieben:</b> Die Kopie hängt an der Maus und rastet wie gewohnt ein. Klicken (links oder rechts) = ablegen. Esc = Kopie verwerfen.";
 }
 function transformSel(M) {
   const sel = selectedShapes(); if (!sel.length) return;

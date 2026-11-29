@@ -275,7 +275,7 @@ $("#file-json").addEventListener("change", async e => {
 });
 
 // ------------------------------------------------------------------ Boden-Vorschau
-let floorCfg = { w: 6, h: 6, mid: null, mid2: null, rand: "", ecke: "", layout: "gleich", rot: 0, grout: true, pal: -1 };
+let floorCfg = { w: 6, h: 6, mid: null, mid2: null, rand: "", ecke: "", layout: "gleich", rot: 0, randRot: 0, randFlip: false, randAlt: false, eckeRot: 0, eckeFlip: false, grout: true, pal: -1 };
 try { Object.assign(floorCfg, JSON.parse(localStorage.getItem("fa-floor") || "{}")); } catch (e) {}
 async function openFloor() {
   ensureArrangement();
@@ -296,10 +296,13 @@ async function openFloor() {
         <label class="field" style="grid-template-columns:1fr" ${floorCfg.layout === "schach" ? "" : "hidden"} id="fl-mid2-wrap"><span>2. Mittelfliese</span><select id="fl-mid2">${opt(by("mitte").length ? by("mitte") : App.lib, floorCfg.mid2 || floorCfg.mid)}</select></label>
         <button class="btn" id="fl-rot">Mitte drehen ↻</button>
         <label class="field" style="grid-template-columns:1fr"><span>Randfliese</span><select id="fl-rand">${opt(by("rand"), floorCfg.rand, "– kein Rand –")}</select></label>
+        <div class="grid2"><button class="btn" id="fl-rrot" title="Randfliese um 90° drehen">Drehen ↻</button><button class="btn" id="fl-rflip" aria-pressed="${!!floorCfg.randFlip}" title="Randfliesen gespiegelt legen – das Muster läuft dann in die andere Richtung weiter">Richtung ⇋</button></div>
+        <label class="row" title="Jede zweite Randfliese wird gespiegelt – für Muster, die über zwei Fliesen weiterlaufen"><input type="checkbox" id="fl-ralt" ${floorCfg.randAlt ? "checked" : ""}> Jede zweite Randfliese spiegeln</label>
         <label class="field" style="grid-template-columns:1fr"><span>Eckfliese</span><select id="fl-ecke">${opt(by("ecke"), floorCfg.ecke, "– keine Ecke –")}</select></label>
+        <div class="grid2"><button class="btn" id="fl-erot" title="Eckfliese um 90° drehen">Drehen ↻</button><button class="btn" id="fl-eflip" aria-pressed="${!!floorCfg.eckeFlip}" title="Eckfliese an der Diagonale spiegeln – die beiden Seiten tauschen">Spiegeln ⤢</button></div>
         <label class="row"><input type="checkbox" id="fl-grout" ${floorCfg.grout ? "checked" : ""}> Fugen zeigen</label>
         <div class="sec"><span class="label-sm">Farben in der Vorschau</span><div class="palettes" id="fl-pal" style="flex-wrap:wrap"></div><p class="help">„Eigene“ = jede Fliese in ihren eigenen Farben. Eine Palette hier anzuklicken ändert nur die Vorschau, nicht die Fliesen.</p></div>
-        <p class="help">Randfliesen werden so gedreht, dass ihre Außenkante (unten gezeichnet) immer nach außen zeigt. Eckfliesen ebenso (Ecke unten links gezeichnet).</p>
+        <p class="help">Randfliesen werden so gedreht, dass ihre Außenkante (unten gezeichnet) immer nach außen zeigt. Eckfliesen ebenso (Ecke unten links gezeichnet). Passt die erste Fliese, aber danach läuft das Muster verkehrt herum: „Richtung ⇋“ oder „Jede zweite spiegeln“ probieren.</p>
       </div>
       <svg id="floor-svg" xmlns="http://www.w3.org/2000/svg"></svg>
     </div></div>`, { width: "min(1300px, 96vw)", height: "92vh" });
@@ -308,6 +311,11 @@ async function openFloor() {
   bind("fl-w", "w", true); bind("fl-h", "h", true); bind("fl-mid", "mid"); bind("fl-mid2", "mid2"); bind("fl-layout", "layout"); bind("fl-rand", "rand"); bind("fl-ecke", "ecke");
   $("#fl-grout").onchange = e => { floorCfg.grout = e.target.checked; rerender(); };
   $("#fl-rot").onclick = () => { floorCfg.rot = (floorCfg.rot + 90) % 360; rerender(); };
+  $("#fl-rrot").onclick = () => { floorCfg.randRot = ((floorCfg.randRot || 0) + 90) % 360; rerender(); };
+  $("#fl-erot").onclick = () => { floorCfg.eckeRot = ((floorCfg.eckeRot || 0) + 90) % 360; rerender(); };
+  $("#fl-rflip").onclick = e => { floorCfg.randFlip = !floorCfg.randFlip; e.target.setAttribute("aria-pressed", floorCfg.randFlip); rerender(); };
+  $("#fl-eflip").onclick = e => { floorCfg.eckeFlip = !floorCfg.eckeFlip; e.target.setAttribute("aria-pressed", floorCfg.eckeFlip); rerender(); };
+  $("#fl-ralt").onchange = e => { floorCfg.randAlt = e.target.checked; rerender(); };
   const palRow = () => {
     const cur = floorCfg.pal ?? -1;
     $("#fl-pal").innerHTML = `<button class="btn" data-fp="-1" aria-pressed="${cur === -1}" style="${cur === -1 ? "border-color:var(--accent);background:var(--accent-soft)" : ""}">Eigene</button>` +
@@ -325,11 +333,21 @@ function floorLayout() {
   const border = !!rand && W >= 3 && H >= 3;
   let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    let tile = mid, rot = 0;
+    let tile = mid, rot = 0, flip = "";
     const L = x === 0, R = x === W - 1, T = y === 0, B = y === H - 1;
     if (border && (L || R || T || B)) {
-      if ((L || R) && (T || B)) { tile = ecke || rand; rot = ecke ? (L && B ? 0 : L && T ? 90 : R && T ? 180 : 270) : (B ? 0 : 180); }
-      else { tile = rand; rot = B ? 0 : L ? 90 : T ? 180 : 270; }
+      if ((L || R) && (T || B)) {
+        tile = ecke || rand; rot = ecke ? (L && B ? 0 : L && T ? 90 : R && T ? 180 : 270) : (B ? 0 : 180);
+        if (ecke) { rot = (rot + (c.eckeRot || 0)) % 360; if (c.eckeFlip) flip = "diag"; }
+        else { rot = (rot + (c.randRot || 0)) % 360; if (c.randFlip) flip = "h"; }
+      } else {
+        tile = rand; rot = (B ? 0 : L ? 90 : T ? 180 : 270);
+        rot = (rot + (c.randRot || 0)) % 360;
+        // Lauf-Index entlang des Randes (im Uhrzeigersinn ab unten links)
+        const k = B ? x : L ? y : T ? W - 1 - x : H - 1 - y;
+        let f = !!c.randFlip; if (c.randAlt && k % 2 === 0) f = !f;
+        if (f) flip = "h";
+      }
     } else {
       const ix = border ? x - 1 : x, iy = border ? y - 1 : y;
       if (c.layout === "rosette") rot = [[0, 90], [270, 180]][iy % 2][ix % 2];
@@ -337,7 +355,7 @@ function floorLayout() {
       if (c.layout === "zufall") rot = Math.floor(rnd() * 4) * 90;
       rot = (rot + c.rot) % 360;
     }
-    cells.push({ x, y, tile, rot });
+    cells.push({ x, y, tile, rot, flip });
   }
   return cells;
 }
@@ -346,7 +364,8 @@ function floorSVGString(cellPx = 100) {
   const used = [...new Set(cells.map(x => x.tile).filter(Boolean))];
   const defs = used.map(t => `<symbol id="fs-${t.id}" viewBox="0 0 ${t.size} ${t.size}">${tileArt(t, (floorCfg.pal ?? -1) >= 0 ? floorCfg.pal : tilePal(t), { noLines: true })}</symbol>`).join("");
   const W = c.w * step - gap, H = c.h * step - gap;
-  const items = cells.map(cl => cl.tile ? `<use href="#fs-${cl.tile.id}" x="${cl.x * step}" y="${cl.y * step}" width="${cellPx}" height="${cellPx}" transform="rotate(${cl.rot} ${cl.x * step + cellPx / 2} ${cl.y * step + cellPx / 2})"/>` : "").join("");
+  const h = cellPx / 2, F = { h: ` matrix(-1 0 0 1 ${cellPx} 0)`, diag: ` matrix(0 -1 -1 0 ${cellPx} ${cellPx})` };
+  const items = cells.map(cl => cl.tile ? `<g transform="translate(${cl.x * step} ${cl.y * step}) rotate(${cl.rot} ${h} ${h})${F[cl.flip] || ""}"><use href="#fs-${cl.tile.id}" width="${cellPx}" height="${cellPx}"/></g>` : "").join("");
   return { svg: `<defs>${defs}</defs><rect x="${-gap}" y="${-gap}" width="${W + gap * 2}" height="${H + gap * 2}" fill="#b9b5ae"/>${items}`, W, H, gap };
 }
 function drawFloor() {
