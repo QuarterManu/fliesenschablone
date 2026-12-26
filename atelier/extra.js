@@ -166,6 +166,7 @@ async function deleteTileById(id) {
   }
 }
 App.libFilter = "alle";
+App.libSel = new Set(); App.libSelMode = false;
 function lastBackupText() {
   let ts = 0; try { ts = +localStorage.getItem("fa-backup") || 0; } catch (e) {}
   if (!ts) return "Noch kein Backup gespeichert.";
@@ -180,32 +181,62 @@ async function openLibrary() {
   const list = App.lib.filter(t => f === "alle" || tileTypes(t).includes(f)).sort((a, b) => (b.updated || 0) - (a.updated || 0));
   const tabs = [["alle", "Alle"], ...TYPES].map(([k, n]) => `<button data-filter="${k}" aria-pressed="${k === f}">${n} (${count(k)})</button>`).join("");
   const cards = list.length ? `<div class="lib-grid">${list.map(t => `
-      <div class="lib-card ${t.id === App.tile.id ? "current" : ""}" data-id="${t.id}" role="button" tabindex="0" aria-label="${esc(t.name)} öffnen">
+      <div class="lib-card ${t.id === App.tile.id ? "current" : ""} ${App.libSel.has(t.id) ? "picked" : ""}" data-id="${t.id}" role="button" tabindex="0" aria-label="${esc(t.name)} ${App.libSelMode ? "auswählen" : "öffnen"}">
+        ${App.libSelMode ? `<span class="lib-check" aria-hidden="true">${App.libSel.has(t.id) ? "✓" : ""}</span>` : ""}
         ${thumb(t)}
         <span class="name">${esc(t.name)}</span>
         <div class="row" style="gap:3px">${tileTypes(t).map(k => `<span class="badge">${TYPE_NAMES[k]}</span>`).join("")}</div>
         <span class="help">${fmtDate(t.updated)}${t.id === App.tile.id ? " · geöffnet" : ""}</span>
-        <div class="row" style="gap:4px"><button class="btn" data-dup="${t.id}" style="padding:3px 8px">Kopie</button><button class="btn danger" data-del="${t.id}" style="padding:3px 8px">Löschen</button></div>
+        ${App.libSelMode ? "" : `<div class="row" style="gap:4px"><button class="btn" data-dup="${t.id}" style="padding:3px 8px">Kopie</button><button class="btn danger" data-del="${t.id}" style="padding:3px 8px">Löschen</button></div>`}
       </div>`).join("")}</div>` : `<p class="help">In dieser Kategorie gibt es noch keine Fliese. Die Kategorie stellst du bei jeder Fliese rechts unter „Fliese“ ein.</p>`;
   const d = openModal(`<header><h2>Bibliothek</h2><button class="btn" data-close>Schließen</button></header>
     <div class="body">
       <div class="row" style="margin-bottom:10px">
         <button class="btn primary" id="lib-new">+ Neue Fliese (leer)</button>
         <button class="btn primary" id="lib-photo">+ Neue Fliese aus Foto</button>
+        <button class="btn" id="lib-selmode" aria-pressed="${App.libSelMode}" title="Mehrere Fliesen auf einmal auswählen, z. B. zum Löschen (auch: Strg + Klick auf eine Fliese)">☑ Mehrere auswählen</button>
         <span class="spacer"></span>
         <div class="seg" role="group" aria-label="Kategorie">${tabs}</div>
       </div>
+      ${App.libSelMode ? `<div class="lib-selbar">
+        <b>${App.libSel.size} ausgewählt</b>
+        <button class="btn" id="lib-selall">Alle hier auswählen (${list.length})</button>
+        <button class="btn" id="lib-selnone" ${App.libSel.size ? "" : "disabled"}>Auswahl aufheben</button>
+        <span class="spacer"></span>
+        <button class="btn danger" id="lib-seldel" ${App.libSel.size ? "" : "disabled"}>${App.libSel.size === 1 ? "1 Fliese" : App.libSel.size + " Fliesen"} löschen</button>
+        <button class="btn primary" id="lib-seldone">Fertig</button>
+      </div>` : ""}
       ${cards}
     </div>
     <footer><span class="help" style="flex:1;align-self:center">Alle Fliesen werden automatisch in diesem Browser gespeichert. ${lastBackupText()}</span>
       <button class="btn" id="lib-load">Backup laden …</button>
       <button class="btn primary" id="lib-save">Backup speichern</button></footer>`, { width: "1000px", height: "86vh" });
   d.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { App.libFilter = b.dataset.filter; openLibrary(); });
+  const toggle = id => { App.libSel.has(id) ? App.libSel.delete(id) : App.libSel.add(id); openLibrary(); };
   d.querySelectorAll(".lib-card").forEach(c => {
     const open = () => { closeModal(); openTile(c.dataset.id); };
-    c.addEventListener("click", e => { if (!e.target.closest("button")) open(); });
-    c.addEventListener("keydown", e => { if (e.key === "Enter") open(); });
+    c.addEventListener("click", e => {
+      if (e.target.closest("button")) return;
+      if (e.ctrlKey || e.metaKey) { App.libSelMode = true; toggle(c.dataset.id); return; }
+      if (App.libSelMode) toggle(c.dataset.id); else open();
+    });
+    c.addEventListener("keydown", e => { if (e.key === "Enter" || (App.libSelMode && e.key === " ")) { e.preventDefault(); App.libSelMode ? toggle(c.dataset.id) : open(); } });
   });
+  $("#lib-selmode").onclick = () => { App.libSelMode = !App.libSelMode; if (!App.libSelMode) App.libSel.clear(); openLibrary(); };
+  if (App.libSelMode) {
+    $("#lib-selall").onclick = () => { for (const t of list) App.libSel.add(t.id); openLibrary(); };
+    $("#lib-selnone").onclick = () => { App.libSel.clear(); openLibrary(); };
+    $("#lib-seldone").onclick = () => { App.libSelMode = false; App.libSel.clear(); openLibrary(); };
+    $("#lib-seldel").onclick = async e => {
+      const b = e.currentTarget, ids = [...App.libSel].filter(id => App.lib.some(t => t.id === id));
+      if (!ids.length) return;
+      if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = `Wirklich ${ids.length === 1 ? "1 Fliese" : ids.length + " Fliesen"} löschen?`; b.classList.add("primary"); return; }
+      for (const id of ids) await deleteTileById(id);
+      App.libSel.clear(); App.libSelMode = false;
+      toast(ids.length === 1 ? "1 Fliese gelöscht" : ids.length + " Fliesen gelöscht");
+      openLibrary();
+    };
+  }
   $("#lib-new").onclick = () => { closeModal(); createTile(); };
   d.querySelectorAll("[data-dup]").forEach(b => b.onclick = async () => {
     const src = App.lib.find(t => t.id === b.dataset.dup);
