@@ -93,6 +93,18 @@ button { cursor: pointer; }
 #canvas.cur-grab { cursor: grab; }
 #canvas.cur-grabbing { cursor: grabbing; }
 #canvas.cur-cell { cursor: cell; }
+#nb-ctrl { position: absolute; inset: 0; pointer-events: none; }
+.nb-bar { position: absolute; transform: translate(-50%, -50%); display: flex; gap: 4px; pointer-events: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 3px; box-shadow: var(--shadow); white-space: nowrap; }
+.nb-bar button { border: 0; background: transparent; padding: 5px 9px; border-radius: 6px; font: inherit; font-size: 13px; color: var(--fg); cursor: pointer; }
+.nb-bar button:hover:not(:disabled) { background: var(--panel-2); }
+.nb-bar button b { font-weight: 600; max-width: 150px; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom; }
+.nb-bar .nb-rot { font-size: 16px; padding: 3px 9px; }
+.nb-menu { max-height: 360px; overflow-y: auto; min-width: 260px; }
+.nb-menu .menu-sep { font-family: var(--font-label); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 8px 10px 2px; }
+.nb-menu .nb-item { display: flex; align-items: center; gap: 10px; }
+.nb-menu .nb-item svg { width: 34px; height: 34px; flex: none; border-radius: 3px; }
+.nb-menu .nb-item > span { display: flex; flex-direction: column; }
+.nb-menu button[aria-current="true"] { background: var(--accent-soft); }
 .stage-ctrl { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; }
 .stage-ctrl .btn { background: var(--panel); box-shadow: var(--shadow); }
 .zoombar { display: flex; align-items: center; gap: 2px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 2px 4px; }
@@ -201,6 +213,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 
   <main id="stage">
     <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="nb-ctrl" hidden></div>
     <div class="stage-top">
       <label class="chip"><input type="checkbox" id="opt-color" checked> Farben zeigen</label>
       <label class="chip"><input type="checkbox" id="opt-thick"> Stege echt dick</label>

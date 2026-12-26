@@ -186,7 +186,7 @@ function openGridMenu(btn) {
   m.querySelectorAll("[data-g]").forEach(b => b.onclick = () => { const [x, y] = b.dataset.g.split(",").map(Number); G.x = x; G.y = y; G.on = true; $("#g-on").checked = true; sync(); apply(); });
   setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
 }
-function floatAway(e) { if (!e.target.closest("#float-menu") && !e.target.closest("#btn-grid") && !e.target.closest("#zoom-pct")) closeFloatMenu(); }
+function floatAway(e) { if (!e.target.closest("#float-menu") && !e.target.closest("#btn-grid") && !e.target.closest("#zoom-pct") && !e.target.closest(".nb-pick")) closeFloatMenu(); }
 function closeFloatMenu() { const m = $("#float-menu"); if (m) m.remove(); document.removeEventListener("pointerdown", floatAway); }
 function openZoomMenu(btn) {
   closeFloatMenu();
@@ -213,11 +213,12 @@ function applyView() {
   L.outside.setAttribute("x", v.cx - vw); L.outside.setAttribute("y", v.cy - vh);
   L.outside.setAttribute("width", vw * 2); L.outside.setAttribute("height", vh * 2);
   updateZoomUI();
+  placeNbBars();
   renderOverlay();
 }
 function fitView() {
-  const [w, h] = canvasSize(), S = App.tile.size, m = 40;
-  App.view.scale = Math.min((w - m * 2) / S, (h - m * 2) / S);
+  const [w, h] = canvasSize(), S = App.tile.size, m = 40, k = nbMode(App.tile) ? 1.36 : 1;
+  App.view.scale = Math.min((w - m * 2) / (S * k), (h - m * 2) / (S * k));
   App.fitScale = App.view.scale;
   App.view.cx = S / 2; App.view.cy = S / 2 + 4;
   applyView();
@@ -276,8 +277,10 @@ function renderAll() {
   const mark = (x1, y1, x2, y2) => svgEl("line", { x1, y1, x2, y2, stroke: "var(--accent)", "stroke-width": 3.2, "stroke-linecap": "round" }, L.type);
   const label = (x, y, txt, rot = 0) => { const e = svgEl("text", { x, y, "font-size": 5, fill: "var(--accent)", "font-family": "Barlow Condensed, sans-serif", "font-weight": 600, "text-anchor": "middle", transform: rot ? `rotate(${rot} ${x} ${y})` : "" }, L.type); e.textContent = txt; };
   const ty = tileTypes(t);
-  if (ty.includes("rand") || ty.includes("ecke")) { mark(0, S + 4, S, S + 4); label(S / 2, S + 11, ty.includes("ecke") ? "Außenkante (Rand und Ecke)" : "Außenkante der Fläche (Randfliese)"); }
-  if (ty.includes("ecke")) { mark(-4, 0, -4, S); label(-9, S / 2, "Außenkante (Eckfliese)", -90); }
+  // Außenkante nur noch als Beschriftung; die Nachbarn zeigen die angrenzenden Fliesen
+  if (ty.includes("rand") || ty.includes("ecke")) label(S / 2, S + 7, "▼ Außenkante ▼");
+  if (ty.includes("ecke")) label(-5, S / 2, "▼ Außenkante ▼", 90);
+  renderNeighbors();
   renderFaces();
   renderLines();
   renderOverlay();
@@ -334,6 +337,8 @@ function renderOverlay() {
     const x0 = Math.min(st.a[0], st.b[0]), y0 = Math.min(st.a[1], st.b[1]);
     svgEl("rect", { x: x0, y: y0, width: Math.abs(st.b[0] - st.a[0]), height: Math.abs(st.b[1] - st.a[1]), fill: "var(--sel)", "fill-opacity": .08, stroke: "var(--sel)", "stroke-dasharray": "4 3", ...sw }, L.over);
   }
+  // Übergabepunkte der Nachbarfliesen
+  for (const h of App.handover || []) svgEl("circle", { cx: h[0], cy: h[1], r: px(3.6), fill: "#d93025", stroke: "#fff", "stroke-width": 1.2, ...sw }, L.over);
   drawCheckOverlay();
   // Einrastpunkt
   if (App.snapMark) {
@@ -444,6 +449,151 @@ function hitFace(p) {
   }
   return best;
 }
+// ------------------------------------------------------------------ Nachbarfliesen (Rand- und Eckfliesen)
+// Neben Rand- und Eckfliesen wird die angrenzende Fliese halb und verblassend angedeutet.
+// Wo ihre Linien an die gemeinsame Kante stoßen, liegen rote Übergabepunkte, an denen die Maus einrastet.
+const NB_SLOTS = {
+  rand: [
+    { k: "left", name: "Links", want: "rand", def: "self", rot: 0 },
+    { k: "right", name: "Rechts", want: "rand", def: "self", rot: 0 },
+    { k: "top", name: "Oben", want: "mitte", def: null, rot: 0 },
+  ],
+  ecke: [
+    { k: "top", name: "Oben", want: "rand", def: "rand", rot: 90 },
+    { k: "right", name: "Rechts", want: "rand", def: "rand", rot: 0 },
+  ],
+};
+const NB_OFF = { left: [-1, 0], right: [1, 0], top: [0, -1] };
+function nbMode(t) { const ty = tileTypes(t); return ty.includes("ecke") ? "ecke" : ty.includes("rand") ? "rand" : null; }
+function nbConf(t, slot) {
+  const m = nbMode(t), saved = t.nb && t.nb[m] && t.nb[m][slot.k];
+  if (saved) return saved;
+  let id = slot.def;
+  if (id === "rand") { const r = App.lib.find(x => x.id !== t.id && tileTypes(x).includes("rand")); id = r ? r.id : null; }
+  return { id, rot: slot.rot };
+}
+function nbSet(t, slot, patch) {
+  const m = nbMode(t); t.nb = t.nb || {}; t.nb[m] = t.nb[m] || {};
+  t.nb[m][slot.k] = { ...nbConf(t, slot), ...patch };
+  App.keyCache = null; renderAll(); if (window.Store) scheduleSave();
+}
+const nbCache = new Map();
+// Linien (und Farbflächen) einer Nachbarfliese in ihren eigenen Koordinaten
+function nbSource(id) {
+  const t = App.tile;
+  if (!id) return null;
+  if (id === "self" || id === t.id) {
+    const ok = App.arr && !App.arrDirty;
+    return { S: t.size, pal: App.palette, lines: ok ? App.arr.pieces.filter(p => !p.frame).map(p => p.pts) : C.tilePolylines(t), faces: ok ? App.arr.faces.filter(f => f.slot).map(f => ({ d: C.faceD(f), s: f.slot })) : [] };
+  }
+  const lt = App.lib.find(x => x.id === id);
+  if (!lt) return null;
+  let c = nbCache.get(id);
+  if (!c || c.upd !== lt.updated) {
+    let arr = null; try { arr = C.arrange(normalizeTile(JSON.parse(JSON.stringify(lt)))); } catch (e) { console.error(e); }
+    c = { upd: lt.updated, S: lt.size, pal: tilePal(lt),
+      lines: arr ? arr.pieces.filter(p => !p.frame).map(p => p.pts) : C.tilePolylines(lt),
+      faces: arr ? arr.faces.filter(f => f.slot).map(f => ({ d: C.faceD(f), s: f.slot })) : [] };
+    nbCache.set(id, c);
+  }
+  return c;
+}
+// Punkt aus Nachbar-Koordinaten in die Koordinaten des Zeichenbretts
+function nbMap(q, src, conf, slotK, S) {
+  const k = S / src.S, a = conf.rot * Math.PI / 180, c = Math.cos(a), sn = Math.sin(a);
+  const dx = q[0] * k - S / 2, dy = q[1] * k - S / 2, o = NB_OFF[slotK];
+  return [S / 2 + dx * c - dy * sn + o[0] * S, S / 2 + dx * sn + dy * c + o[1] * S];
+}
+function renderNeighbors() {
+  const t = App.tile, S = t.size, mode = nbMode(t);
+  L.bg.innerHTML = ""; App.handover = [];
+  const bar = $("#nb-ctrl"); if (bar) bar.innerHTML = "";
+  if (!mode) { if (bar) bar.hidden = true; return; }
+  const defs = svgEl("defs", {}, L.bg);
+  for (const slot of NB_SLOTS[mode]) {
+    const conf = nbConf(t, slot), src = nbSource(conf.id), o = NB_OFF[slot.k];
+    // Bereich: die halbe Fliese an der gemeinsamen Kante, von 50 % zur Mitte hin auslaufend
+    const area = { left: [-S / 2, 0, S / 2, S], right: [S, 0, S / 2, S], top: [0, -S / 2, S, S / 2] }[slot.k];
+    const g1 = { left: [0, 0, -S / 2, 0], right: [S, 0, S * 1.5, 0], top: [0, 0, 0, -S / 2] }[slot.k];
+    const gid = "nbg-" + slot.k, mid = "nbm-" + slot.k;
+    const lg = svgEl("linearGradient", { id: gid, gradientUnits: "userSpaceOnUse", x1: g1[0], y1: g1[1], x2: g1[2], y2: g1[3] }, defs);
+    svgEl("stop", { offset: 0, "stop-color": "#fff", "stop-opacity": .5 }, lg);
+    svgEl("stop", { offset: 1, "stop-color": "#fff", "stop-opacity": 0 }, lg);
+    const mk = svgEl("mask", { id: mid, maskUnits: "userSpaceOnUse", x: area[0], y: area[1], width: area[2], height: area[3] }, defs);
+    svgEl("rect", { x: area[0], y: area[1], width: area[2], height: area[3], fill: `url(#${gid})` }, mk);
+    const grp = svgEl("g", { mask: `url(#${mid})` }, L.bg);
+    if (!src) {
+      svgEl("rect", { x: area[0], y: area[1], width: area[2], height: area[3], fill: "var(--paper)", stroke: "var(--ink)", "stroke-dasharray": "4 4", "vector-effect": "non-scaling-stroke" }, grp);
+    } else {
+      const k = S / src.S;
+      const inner = svgEl("g", { transform: `translate(${o[0] * S} ${o[1] * S}) rotate(${conf.rot} ${S / 2} ${S / 2}) scale(${k})` }, grp);
+      const pal = PALETTES[src.pal] || PALETTES[App.palette];
+      svgEl("rect", { width: src.S, height: src.S, fill: App.opts.color ? pal.colors[0] : "var(--paper)" }, inner);
+      if (App.opts.color) for (const f of src.faces) svgEl("path", { d: f.d, fill: pal.colors[f.s], "fill-rule": "evenodd" }, inner);
+      svgEl("path", { d: src.lines.map(pl => C.ptsToD(pl)).join(""), fill: "none", stroke: "var(--ink)", "stroke-width": 2, "vector-effect": "non-scaling-stroke", "stroke-linejoin": "round" }, inner);
+      svgEl("rect", { width: src.S, height: src.S, fill: "none", stroke: "var(--ink)", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }, inner);
+      // Übergabepunkte an der gemeinsamen Kante
+      const ax = slot.k === "top" ? 1 : 0, val = slot.k === "left" ? 0 : slot.k === "right" ? S : 0, seen = new Set();
+      const push = q => { const v = q[1 - ax]; if (v < 0.3 || v > S - 0.3) return; const key = Math.round(v * 20); if (seen.has(key)) return; seen.add(key); App.handover.push(ax ? [v, 0] : [val, v]); };
+      for (const pl of src.lines) {
+        const m = pl.map(q => nbMap(q, src, conf, slot.k, S));
+        for (let i = 0; i + 1 < m.length; i++) {
+          const a = m[i], b = m[i + 1], da = a[ax] - val, db = b[ax] - val;
+          if (Math.abs(da) < 0.02 && Math.abs(db) < 0.02) continue; // läuft entlang der Kante
+          if (Math.abs(da) < 0.02) push(a); else if (Math.abs(db) < 0.02) push(b);
+          else if (da * db < 0) { const u = da / (da - db); push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]); }
+        }
+      }
+    }
+    if (bar) {
+      const lt = conf.id && conf.id !== "self" ? App.lib.find(x => x.id === conf.id) : null;
+      const nm = conf.id === "self" || conf.id === t.id ? "Diese Fliese" : lt ? lt.name : "Fliese wählen";
+      const el = document.createElement("div");
+      el.className = "nb-bar"; el.dataset.slot = slot.k;
+      el.innerHTML = `<button class="nb-pick" title="${slot.name}: angrenzende Fliese wählen">${slot.name}: <b>${escapeHtml(nm)}</b> ▾</button><button class="nb-rot" title="Angrenzende Fliese um 90° drehen" ${src ? "" : "disabled"}>↻</button>`;
+      el.querySelector(".nb-pick").onclick = e => openNbMenu(e.currentTarget, slot);
+      el.querySelector(".nb-rot").onclick = () => nbSet(t, slot, { rot: (conf.rot + 90) % 360 });
+      bar.appendChild(el);
+    }
+  }
+  if (bar) { bar.hidden = false; placeNbBars(); }
+}
+function escapeHtml(x) { return String(x).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function placeNbBars() {
+  const bar = $("#nb-ctrl"); if (!bar || bar.hidden) return;
+  const S = App.tile.size, m = svg.getScreenCTM(), st = $("#stage").getBoundingClientRect();
+  if (!m) return;
+  // Knöpfe über der oberen Fliesenkante: links/rechts außen an den Ecken, oben in der Mitte
+  const X = v => m.a * v + m.e - st.left, Y = v => m.d * v + m.f - st.top;
+  bar.querySelectorAll(".nb-bar").forEach(el => {
+    const w = el.offsetWidth, h = el.offsetHeight, k = el.dataset.slot;
+    let x = k === "left" ? X(0) - w / 2 - 8 : k === "right" ? X(S) + w / 2 + 8 : X(S / 2);
+    let y = Y(0) - h / 2 - 10;
+    x = C.clamp(x, w / 2 + 8, st.width - w / 2 - 8); y = C.clamp(y, h / 2 + 48, st.height - h / 2 - 64);
+    el.style.left = x + "px"; el.style.top = y + "px";
+  });
+}
+function openNbMenu(btn, slot) {
+  closeFloatMenu();
+  const t = App.tile, conf = nbConf(t, slot);
+  const m = document.createElement("div");
+  m.className = "menu nb-menu"; m.id = "float-menu";
+  const r = btn.getBoundingClientRect();
+  m.style.left = Math.min(r.left, innerWidth - 300) + "px";
+  m.style.top = Math.min(r.bottom + 6, innerHeight - 380) + "px";
+  const fits = App.lib.filter(x => x.id !== t.id && tileTypes(x).includes(slot.want));
+  const rest = App.lib.filter(x => x.id !== t.id && !tileTypes(x).includes(slot.want));
+  const item = (id, name, sub, art) => `<button data-nb="${id}" ${conf.id === id ? 'aria-current="true"' : ""}><span class="nb-item">${art || ""}<span>${escapeHtml(name)}${sub ? `<small>${sub}</small>` : ""}</span></span></button>`;
+  const W = { rand: "Randfliesen", mitte: "Mittelfliesen", ecke: "Eckfliesen" }[slot.want];
+  m.innerHTML = item("self", "Diese Fliese", "die Fliese, an der du gerade zeichnest", "") +
+    (fits.length ? `<div class="menu-sep">${W}</div>` + fits.map(x => item(x.id, x.name, "", thumb(x))).join("") : "") +
+    (rest.length ? `<div class="menu-sep">Andere Fliesen</div>` + rest.map(x => item(x.id, x.name, "", thumb(x))).join("") : "") +
+    item("", "Keine", "nur eine leere Fläche andeuten", "");
+  document.body.appendChild(m);
+  m.querySelectorAll("[data-nb]").forEach(b => b.onclick = () => { nbSet(t, slot, { id: b.dataset.nb || null }); closeFloatMenu(); });
+  setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
+}
+
 function buildKeyCache() {
   const t = App.tile, S = t.size, pts = [];
   const add = (p, label, prio) => pts.push({ p, label, prio });
@@ -456,6 +606,7 @@ function buildKeyCache() {
     k.forEach((p, i) => add(p, (s.t === "ellipse" || s.t === "arc") && i === 0 ? "Mittelpunkt" : "Punkt", 1));
   }
   if (App.arr && !App.arrDirty) for (const n of App.arr.nodes) add(n, "Schnittpunkt", 1);
+  for (const h of App.handover || []) add(h, "Übergabepunkt", -1);
   App.keyCache = pts;
 }
 function snap(p, opt = {}) {
@@ -526,7 +677,7 @@ function computeArrangement() {
   catch (e) { console.error(e); }
   $("#busy-chip").classList.remove("on");
   App.keyCache = null;
-  renderFaces(); renderLines(); renderOverlay();
+  renderNeighbors(); renderFaces(); renderLines(); renderOverlay();
 }
 function ensureArrangement() { if (App.arrDirty || !App.arr) { clearTimeout(App.arrTimer); computeArrangement(); } return App.arr; }
 // Radierpunkte entfernen, die auf einer veränderten Form lagen
@@ -597,6 +748,7 @@ function beginMove(p) {
   [[0, 0], [S, 0], [S, S], [0, S]].forEach(q => add(q, "Ecke"));
   add([S / 2, S / 2], "Mitte");
   [[S / 2, 0], [S, S / 2], [S / 2, S], [0, S / 2]].forEach(q => add(q, "Kantenmitte"));
+  for (const h of App.handover || []) add(h, "Übergabepunkt");
   for (const s of t.shapes) {
     if (ids.has(s.id)) continue;
     for (const im of allImages(s)) C.keyPoints(im.s).forEach((q, i) => add(q, (s.t === "ellipse" || s.t === "arc") && i === 0 ? "Mittelpunkt" : "Punkt"));
@@ -1510,7 +1662,7 @@ function renderSide() {
   h += sec("Fliese", `<label class="field" style="grid-template-columns:1fr"><span>Name</span><input id="side-name" value="${esc(t.name)}" style="padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:#1b1d20"></label>
     <span>Verwendbar als</span>
     <div class="row" style="gap:12px">${TYPES.map(([k, n]) => `<label class="row" style="gap:4px"><input type="checkbox" data-ty="${k}" ${tyNow.includes(k) ? "checked" : ""}> ${n}</label>`).join("")}</div>
-    <p class="help" style="margin:0">Eine Fliese kann mehrere Rollen haben – z. B. Ecke und Mitte (vier gedreht ergeben eine Rosette). Randfliesen: Rand liegt unten. Eckfliesen: Ecke liegt unten links.</p>
+    <p class="help" style="margin:0">Eine Fliese kann mehrere Rollen haben – z. B. Ecke und Mitte (vier gedreht ergeben eine Rosette). Randfliesen: Rand liegt unten. Eckfliesen: Ecke liegt unten links. Bei Rand- und Eckfliesen werden die angrenzenden Fliesen am Zeichenbrett angedeutet – oben bzw. an der Seite wählen und drehen. An den roten Übergabepunkten rastet die Maus ein.</p>
     <label class="field"><span>Größe (mm)</span><select id="tile-size">${[100, 150, 200, 250, 300].map(v => `<option ${t.size === v ? "selected" : ""}>${v}</option>`).join("")}${[100, 150, 200, 250, 300].includes(t.size) ? "" : `<option selected>${t.size}</option>`}</select></label>
     <button class="btn" data-act="sym">Symmetrie: ${esc(C.GROUPS[t.sym].name)}</button>
     <button class="btn" data-act="check">Linien prüfen (alles verbunden?)</button>
