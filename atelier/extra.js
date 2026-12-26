@@ -83,7 +83,32 @@ function tileTypes(t) {
 function normalizeTile(t) {
   t.types = tileTypes(t);
   t.type = t.types[0];
+  migrateColors(t);
   return t;
+}
+// Alte Fliesen (eine von fünf festen Paletten) auf die eigene Palette je Fliese umstellen.
+// Jede Farbe behält ihren Farbton; alle Felder bekommen 100 % Sättigung.
+function migrateColors(t) {
+  let lastPal = 0; try { lastPal = +localStorage.getItem("fa-palette") || 0; } catch (e) {}
+  const old = PALETTES[t.palette] || PALETTES[lastPal] || PALETTES[0];
+  let changed = false;
+  if (!Array.isArray(t.colors) || !t.colors.length) {
+    t.colors = ALL_COLORS.slice(); changed = true;
+    t.ground = { c: Math.max(0, t.colors.indexOf(old.colors[0])), sat: 100 };
+    if (t.render && t.render.faces) t.render.faces = t.render.faces.map(f => f.s && f.c === undefined ? { d: f.d, c: Math.max(0, t.colors.indexOf(old.colors[f.s])), sat: 100 } : f);
+  }
+  if (!t.ground) { t.ground = { c: 0, sat: 100 }; changed = true; }
+  if ((t.fills || []).some(f => f.c === undefined)) {
+    t.fills = t.fills.map(f => {
+      if (f.c !== undefined) return f;
+      const hex = old.colors[f.slot] || old.colors[1];
+      let c = t.colors.indexOf(hex); if (c < 0) { t.colors.push(hex); c = t.colors.length - 1; }
+      return { x: f.x, y: f.y, c, sat: 100 };
+    });
+    changed = true;
+  }
+  if ("palette" in t) { delete t.palette; changed = true; }
+  return changed;
 }
 
 function setSaveState(state) {
@@ -99,7 +124,7 @@ function setSaveState(state) {
 const d1 = (pts, closed) => pts.length ? "M" + pts.map(p => (Math.round(p[0] * 10) / 10) + " " + (Math.round(p[1] * 10) / 10)).join("L") + (closed ? "Z" : "") : "";
 function makeRender(arr) {
   return {
-    faces: arr.faces.map(f => ({ d: d1(f.ring, true) + f.holes.map(h => d1(h, true)).join(""), s: f.slot })),
+    faces: arr.faces.filter(f => f.col).map(f => ({ d: d1(f.ring, true) + f.holes.map(h => d1(h, true)).join(""), c: f.col.c, sat: f.col.sat })),
     lines: arr.pieces.filter(p => !p.frame).map(p => d1(p.pts)).join(""),
   };
 }
@@ -123,18 +148,18 @@ async function saveCurrent() {
 }
 
 // ------------------------------------------------------------------ Vorschaubilder
-function tileArt(t, pal, opts = {}) {
-  const S = t.size, colors = PALETTES[pal].colors;
+function tileArt(t, opts = {}) {
+  const S = t.size;
+  if (!t.colors) migrateColors(t);
   let faces = "", lines = "";
   if (t.render) {
-    faces = t.render.faces.filter(f => f.s).map(f => `<path d="${f.d}" fill="${colors[f.s]}" fill-rule="evenodd"/>`).join("");
+    faces = t.render.faces.filter(f => f.c !== undefined).map(f => `<path d="${f.d}" fill="${tileColor(t, f)}" fill-rule="evenodd"/>`).join("");
     lines = t.render.lines;
   } else lines = Core.tilePolylines(t).map(pl => Core.ptsToD(pl)).join("");
   const lw = opts.lw ?? S / 160;
-  return `<rect width="${S}" height="${S}" fill="${colors[0]}"/>${faces}${opts.noLines ? "" : `<path d="${lines}" fill="none" stroke="#202225" stroke-width="${lw}" stroke-linejoin="round" stroke-opacity="${opts.lineOpacity ?? 1}"/>`}<rect width="${S}" height="${S}" fill="none" stroke="#202225" stroke-width="${lw * 1.5}"/>`;
+  return `<rect width="${S}" height="${S}" fill="${groundColor(t)}"/>${faces}${opts.noLines ? "" : `<path d="${lines}" fill="none" stroke="#202225" stroke-width="${lw}" stroke-linejoin="round" stroke-opacity="${opts.lineOpacity ?? 1}"/>`}<rect width="${S}" height="${S}" fill="none" stroke="#202225" stroke-width="${lw * 1.5}"/>`;
 }
-const tilePal = t => (t.palette ?? App.palette);
-const thumb = (t, pal = tilePal(t)) => `<svg viewBox="0 0 ${t.size} ${t.size}" aria-hidden="true">${tileArt(t, pal)}</svg>`;
+const thumb = t => `<svg viewBox="0 0 ${t.size} ${t.size}" aria-hidden="true">${tileArt(t)}</svg>`;
 
 // ------------------------------------------------------------------ Bibliothek
 async function openTile(id) {
@@ -349,7 +374,7 @@ async function openFloor() {
         <label class="field" style="grid-template-columns:1fr"><span>Eckfliese</span><select id="fl-ecke">${opt(by("ecke"), floorCfg.ecke, "– keine Ecke –")}</select></label>
         <div class="grid2"><button class="btn" id="fl-erot" title="Eckfliese um 90° drehen">Drehen ↻</button><button class="btn" id="fl-eflip" aria-pressed="${!!floorCfg.eckeFlip}" title="Eckfliese an der Diagonale spiegeln – die beiden Seiten tauschen">Spiegeln ⤢</button></div>
         <label class="row"><input type="checkbox" id="fl-grout" ${floorCfg.grout ? "checked" : ""}> Fugen zeigen</label>
-        <div class="sec"><span class="label-sm">Farben in der Vorschau</span><div class="palettes" id="fl-pal" style="flex-wrap:wrap"></div><p class="help">„Eigene“ = jede Fliese in ihren eigenen Farben. Eine Palette hier anzuklicken ändert nur die Vorschau, nicht die Fliesen.</p></div>
+
         <p class="help">Randfliesen werden so gedreht, dass ihre Außenkante (unten gezeichnet) immer nach außen zeigt. Eckfliesen ebenso (Ecke unten links gezeichnet). Passt die erste Fliese, aber danach läuft das Muster verkehrt herum: „Richtung ⇋“ oder „Jede zweite spiegeln“ probieren.</p>
       </div>
       <svg id="floor-svg" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -364,13 +389,6 @@ async function openFloor() {
   $("#fl-rflip").onclick = e => { floorCfg.randFlip = !floorCfg.randFlip; e.target.setAttribute("aria-pressed", floorCfg.randFlip); rerender(); };
   $("#fl-eflip").onclick = e => { floorCfg.eckeFlip = !floorCfg.eckeFlip; e.target.setAttribute("aria-pressed", floorCfg.eckeFlip); rerender(); };
   $("#fl-ralt").onchange = e => { floorCfg.randAlt = e.target.checked; rerender(); };
-  const palRow = () => {
-    const cur = floorCfg.pal ?? -1;
-    $("#fl-pal").innerHTML = `<button class="btn" data-fp="-1" aria-pressed="${cur === -1}" style="${cur === -1 ? "border-color:var(--accent);background:var(--accent-soft)" : ""}">Eigene</button>` +
-      PALETTES.map((p, i) => `<button class="pal" data-fp="${i}" title="${p.name}" aria-pressed="${i === cur}">${p.colors.map(c => `<span style="background:${c}"></span>`).join("")}</button>`).join("");
-    document.querySelectorAll("[data-fp]").forEach(b => b.onclick = () => { floorCfg.pal = +b.dataset.fp; palRow(); rerender(); });
-  };
-  palRow();
   $("#floor-jpg").onclick = saveFloorJpg;
   drawFloor();
 }
@@ -410,7 +428,7 @@ function floorLayout() {
 function floorSVGString(cellPx = 100) {
   const c = floorCfg, cells = floorLayout(), gap = c.grout ? cellPx * 0.03 : 0, step = cellPx + gap;
   const used = [...new Set(cells.map(x => x.tile).filter(Boolean))];
-  const defs = used.map(t => `<symbol id="fs-${t.id}" viewBox="0 0 ${t.size} ${t.size}">${tileArt(t, (floorCfg.pal ?? -1) >= 0 ? floorCfg.pal : tilePal(t), { noLines: true })}</symbol>`).join("");
+  const defs = used.map(t => `<symbol id="fs-${t.id}" viewBox="0 0 ${t.size} ${t.size}">${tileArt(t, { noLines: true })}</symbol>`).join("");
   const W = c.w * step - gap, H = c.h * step - gap;
   const h = cellPx / 2, F = { h: ` matrix(-1 0 0 1 ${cellPx} 0)`, diag: ` matrix(0 -1 -1 0 ${cellPx} ${cellPx})` };
   const items = cells.map(cl => cl.tile ? `<g transform="translate(${cl.x * step} ${cl.y * step}) rotate(${cl.rot} ${h} ${h})${F[cl.flip] || ""}"><use href="#fs-${cl.tile.id}" width="${cellPx}" height="${cellPx}"/></g>` : "").join("");
@@ -480,10 +498,10 @@ async function saveFile(name, blob) {
 function tileCanvas(tile, arr, pxSize, withLines = true) {
   const S = tile.size, k = pxSize / S, cv = document.createElement("canvas");
   cv.width = cv.height = pxSize;
-  const ctx = cv.getContext("2d"), pal = PALETTES[App.palette].colors;
-  ctx.fillStyle = pal[0]; ctx.fillRect(0, 0, pxSize, pxSize);
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = groundColor(tile); ctx.fillRect(0, 0, pxSize, pxSize);
   ctx.setTransform(k, 0, 0, k, 0, 0);
-  for (const f of arr.faces) if (f.slot) { ctx.fillStyle = pal[f.slot]; ctx.fill(new Path2D(Core.faceD(f)), "evenodd"); }
+  for (const f of arr.faces) if (f.col) { ctx.fillStyle = tileColor(tile, f.col); ctx.fill(new Path2D(Core.faceD(f)), "evenodd"); }
   if (withLines) {
     ctx.strokeStyle = "#1e2023"; ctx.lineWidth = 0.6; ctx.lineJoin = "round"; ctx.lineCap = "round";
     ctx.stroke(new Path2D(arr.pieces.map(p => Core.ptsToD(p.pts)).join("")));
@@ -511,7 +529,7 @@ async function exportPDF() {
   doc.addPage([S + 2 * m, S + 2 * m + 12], "portrait");
   const cv = tileCanvas(t, arr, 1600, true);
   doc.addImage(cv.toDataURL("image/jpeg", 0.88), "JPEG", m, m, S, S);
-  doc.text(`Farbvorschau – Palette „${PALETTES[App.palette].name}“`, m, m + S + 8);
+  doc.text(`Farbvorschau – ${t.name}`, m, m + S + 8);
   await saveFile(`${t.name}.pdf`, doc.output("blob"));
 }
 async function exportSVG() {
@@ -776,8 +794,9 @@ async function rotateBackground() {
   // Bestehende Fliesen übernehmen: fehlende Typ-Angaben ergänzen (Standard: wie bisher, sonst Mitte)
   for (const t of lib) {
     const had = Array.isArray(t.types) && t.types.length;
+    const mig = migrateColors(t);
     normalizeTile(t);
-    if (!had) await Store.saveTile(t).catch(() => {});
+    if (!had || mig) await Store.saveTile(t).catch(() => {});
   }
   App.lib = lib;
   if (!lib.length) {

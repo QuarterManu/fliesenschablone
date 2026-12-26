@@ -534,7 +534,7 @@ const Core = (() => {
     for (const fl of fills) {
       const p = [fl.x, fl.y];
       const f = facesByArea.find(f => p[0] >= f.bbox[0] && p[0] <= f.bbox[2] && p[1] >= f.bbox[1] && p[1] <= f.bbox[3] && pointInFace(p, f));
-      if (f) f.slot = fl.slot;
+      if (f) { f.slot = 1; f.col = { c: fl.c ?? fl.slot ?? 1, sat: fl.sat ?? 100 }; }
     }
     const nodeSet = new Map();
     for (const pc of pieces) for (const p of [pc.pts[0], pc.pts[pc.pts.length - 1]]) nodeSet.set(Math.round(p[0] * 20) + ":" + Math.round(p[1] * 20), p);

@@ -21,6 +21,16 @@ const PALETTES = [
   { name: "Lissabon", colors: ["#f2f0eb", "#2c5da9", "#16325c", "#e0b33a", "#a2a6aa"] },
 ];
 const TYPE_NAMES = { mitte: "Mitte", rand: "Rand", ecke: "Ecke" };
+// Eine Palette je Fliese: alle bisher verwendeten Farben, eigene können dazukommen.
+// Ein Feld speichert Farbe (Nummer in der Palette) und Sättigung (100/70/40/10 %; 0 % wäre Weiß).
+const ALL_COLORS = [...new Set(PALETTES.flatMap(p => p.colors))];
+const SATS = [100, 70, 40, 10];
+function tint(hex, sat = 100) {
+  const n = parseInt(String(hex || "#ffffff").slice(1), 16), k = sat / 100;
+  return "#" + [n >> 16 & 255, n >> 8 & 255, n & 255].map(v => Math.round(255 - (255 - v) * k).toString(16).padStart(2, "0")).join("");
+}
+function tileColor(t, ref) { return tint((t.colors || ALL_COLORS)[ref.c] || "#ffffff", ref.sat ?? 100); }
+function groundColor(t) { return tileColor(t, t.ground || { c: 0, sat: 100 }); }
 
 const App = {
   tile: null,
@@ -33,7 +43,7 @@ const App = {
   opts: { snap: true, grid: { on: true, x: 10, y: 10, center: false }, color: true, thick: false },
   fitScale: 3,
   to: { sides: 6, points: 8, ratio: 45, leafW: 45, circleMode: "kreis", rectCenter: false, stab: 16, offset: 3, swingCorner: false, offsetBoth: false,
-        corner: false, slot: 1, repN: 8, repCenter: "mitte", repFull: true, repStep: 45, rowN: 4, rowDx: 20, rowDy: 0 },
+        corner: false, fc: 1, sat: 100, repN: 8, repCenter: "mitte", repFull: true, repStep: 45, rowN: 4, rowDx: 20, rowDy: 0 },
   st: null,          // laufende Werkzeug-Aktion
   hover: null,
   keyCache: null,
@@ -101,7 +111,7 @@ const HINTS = {
 
 // ------------------------------------------------------------------ Fliese
 function newTile(type = "mitte", name) {
-  return { id: C.uid("t"), name: name || "Neue Fliese", type, types: [type], size: 200, sym: "none", palette: App.palette, shapes: [], erasers: [], fills: [],
+  return { id: C.uid("t"), name: name || "Neue Fliese", type, types: [type], size: 200, sym: "none", colors: (App.tile && App.tile.colors ? App.tile.colors : ALL_COLORS).slice(), ground: App.tile && App.tile.ground ? { ...App.tile.ground } : { c: 0, sat: 100 }, shapes: [], erasers: [], fills: [],
     bg: null, bgOpacity: 0.5, bgShow: true, created: Date.now(), updated: Date.now() };
 }
 function sampleTile() {
@@ -186,7 +196,7 @@ function openGridMenu(btn) {
   m.querySelectorAll("[data-g]").forEach(b => b.onclick = () => { const [x, y] = b.dataset.g.split(",").map(Number); G.x = x; G.y = y; G.on = true; $("#g-on").checked = true; sync(); apply(); });
   setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
 }
-function floatAway(e) { if (!e.target.closest("#float-menu") && !e.target.closest("#btn-grid") && !e.target.closest("#zoom-pct") && !e.target.closest(".nb-pick")) closeFloatMenu(); }
+function floatAway(e) { if (!e.target.closest("#float-menu") && !e.target.closest("#btn-grid") && !e.target.closest("#zoom-pct") && !e.target.closest(".nb-pick") && !e.target.closest("#palettes")) closeFloatMenu(); }
 function closeFloatMenu() { const m = $("#float-menu"); if (m) m.remove(); document.removeEventListener("pointerdown", floatAway); }
 function openZoomMenu(btn) {
   closeFloatMenu();
@@ -256,7 +266,7 @@ function renderAll() {
   const t = App.tile, S = t.size;
   L.paper.setAttribute("width", S); L.paper.setAttribute("height", S);
   L.frame.setAttribute("width", S); L.frame.setAttribute("height", S);
-  L.paper.setAttribute("fill", App.opts.color ? PALETTES[App.palette].colors[0] : "var(--paper)");
+  L.paper.setAttribute("fill", App.opts.color ? groundColor(t) : "var(--paper)");
   // Vorlage
   if (App.bgImg && t.bgShow) {
     L.bgimg.setAttribute("href", App.bgImg);
@@ -288,10 +298,9 @@ function renderAll() {
 function renderFaces() {
   L.faces.innerHTML = "";
   if (!App.opts.color || !App.arr || App.arrDirty) return;
-  const pal = PALETTES[App.palette].colors;
-  const bySlot = {};
-  for (const f of App.arr.faces) if (f.slot) (bySlot[f.slot] = bySlot[f.slot] || []).push(C.faceD(f));
-  for (const k in bySlot) svgEl("path", { d: bySlot[k].join(""), fill: pal[k], "fill-rule": "evenodd", opacity: App.bgImg && App.tile.bgShow ? .75 : 1 }, L.faces);
+  const byCol = {};
+  for (const f of App.arr.faces) if (f.col) { const c = tileColor(App.tile, f.col); (byCol[c] = byCol[c] || []).push(C.faceD(f)); }
+  for (const c in byCol) svgEl("path", { d: byCol[c].join(""), fill: c, "fill-rule": "evenodd", opacity: App.bgImg && App.tile.bgShow ? .75 : 1 }, L.faces);
 }
 function renderLines() {
   let d = "";
@@ -484,16 +493,17 @@ function nbSource(id) {
   if (!id) return null;
   if (id === "self" || id === t.id) {
     const ok = App.arr && !App.arrDirty;
-    return { S: t.size, pal: App.palette, lines: ok ? App.arr.pieces.filter(p => !p.frame).map(p => p.pts) : C.tilePolylines(t), faces: ok ? App.arr.faces.filter(f => f.slot).map(f => ({ d: C.faceD(f), s: f.slot })) : [] };
+    return { S: t.size, ground: groundColor(t), lines: ok ? App.arr.pieces.filter(p => !p.frame).map(p => p.pts) : C.tilePolylines(t), faces: ok ? App.arr.faces.filter(f => f.col).map(f => ({ d: C.faceD(f), fill: tileColor(t, f.col) })) : [] };
   }
   const lt = App.lib.find(x => x.id === id);
   if (!lt) return null;
   let c = nbCache.get(id);
   if (!c || c.upd !== lt.updated) {
-    let arr = null; try { arr = C.arrange(normalizeTile(JSON.parse(JSON.stringify(lt)))); } catch (e) { console.error(e); }
-    c = { upd: lt.updated, S: lt.size, pal: tilePal(lt),
+    const nt = normalizeTile(JSON.parse(JSON.stringify(lt)));
+    let arr = null; try { arr = C.arrange(nt); } catch (e) { console.error(e); }
+    c = { upd: lt.updated, S: lt.size, ground: groundColor(nt),
       lines: arr ? arr.pieces.filter(p => !p.frame).map(p => p.pts) : C.tilePolylines(lt),
-      faces: arr ? arr.faces.filter(f => f.slot).map(f => ({ d: C.faceD(f), s: f.slot })) : [] };
+      faces: arr ? arr.faces.filter(f => f.col).map(f => ({ d: C.faceD(f), fill: tileColor(nt, f.col) })) : [] };
     nbCache.set(id, c);
   }
   return c;
@@ -527,9 +537,8 @@ function renderNeighbors() {
     } else {
       const k = S / src.S;
       const inner = svgEl("g", { transform: `translate(${o[0] * S} ${o[1] * S}) rotate(${conf.rot} ${S / 2} ${S / 2}) scale(${k})` }, grp);
-      const pal = PALETTES[src.pal] || PALETTES[App.palette];
-      svgEl("rect", { width: src.S, height: src.S, fill: App.opts.color ? pal.colors[0] : "var(--paper)" }, inner);
-      if (App.opts.color) for (const f of src.faces) svgEl("path", { d: f.d, fill: pal.colors[f.s], "fill-rule": "evenodd" }, inner);
+      svgEl("rect", { width: src.S, height: src.S, fill: App.opts.color ? src.ground : "var(--paper)" }, inner);
+      if (App.opts.color) for (const f of src.faces) svgEl("path", { d: f.d, fill: f.fill, "fill-rule": "evenodd" }, inner);
       svgEl("path", { d: src.lines.map(pl => C.ptsToD(pl)).join(""), fill: "none", stroke: "var(--ink)", "stroke-width": 2, "vector-effect": "non-scaling-stroke", "stroke-linejoin": "round" }, inner);
       svgEl("rect", { width: src.S, height: src.S, fill: "none", stroke: "var(--ink)", "stroke-width": 2, "vector-effect": "non-scaling-stroke" }, inner);
       // Übergabepunkte an der gemeinsamen Kante
@@ -644,7 +653,7 @@ function snapAngle(a, p) {
 // ------------------------------------------------------------------ Verlauf & Änderungen
 function snapshot() {
   const t = App.tile;
-  return JSON.stringify({ shapes: t.shapes, erasers: t.erasers, fills: t.fills, sym: t.sym, size: t.size, type: t.type, types: t.types, name: t.name, okEnds: t.okEnds || [] });
+  return JSON.stringify({ shapes: t.shapes, erasers: t.erasers, fills: t.fills, colors: t.colors, ground: t.ground, sym: t.sym, size: t.size, type: t.type, types: t.types, name: t.name, okEnds: t.okEnds || [] });
 }
 function pushHistory() {
   App.hist.undo.push(snapshot());
@@ -652,7 +661,7 @@ function pushHistory() {
   App.hist.redo = [];
   updateUndoButtons();
 }
-function restore(s) { Object.assign(App.tile, JSON.parse(s)); App.sel = []; flatCache = new WeakMap(); changed(true); syncTop(); }
+function restore(s) { Object.assign(App.tile, JSON.parse(s)); App.sel = []; flatCache = new WeakMap(); changed(true); syncTop(); buildPalettes(); }
 function undo() { if (!App.hist.undo.length) return; App.hist.redo.push(snapshot()); restore(App.hist.undo.pop()); updateUndoButtons(); }
 function redo() { if (!App.hist.redo.length) return; App.hist.undo.push(snapshot()); restore(App.hist.redo.pop()); updateUndoButtons(); }
 function updateUndoButtons() { $("#btn-undo").disabled = !App.hist.undo.length; $("#btn-redo").disabled = !App.hist.redo.length; }
@@ -1255,7 +1264,7 @@ Tools.cut = {
 Tools.fill = {
   move(p) {
     const f = hitFace(p);
-    App.hover = f ? { kind: "face", face: f, color: App.to.slot ? PALETTES[App.palette].colors[App.to.slot] : PALETTES[App.palette].colors[0] } : null;
+    App.hover = f ? { kind: "face", face: f, color: App.to.fc >= 0 ? tileColor(App.tile, { c: App.to.fc, sat: App.to.sat }) : groundColor(App.tile) } : null;
     renderOverlay();
   },
   down(p) {
@@ -1264,7 +1273,7 @@ Tools.fill = {
     const t = App.tile, ops = C.GROUPS[t.sym].ops;
     edit(() => {
       t.fills = t.fills.filter(fl => !ops.some(op => C.pointInFace(C.opApply(op, [fl.x, fl.y], t.size), f)));
-      if (App.to.slot) t.fills.push({ x: C.r3(p[0]), y: C.r3(p[1]), slot: App.to.slot });
+      if (App.to.fc >= 0) t.fills.push({ x: C.r3(p[0]), y: C.r3(p[1]), c: App.to.fc, sat: App.to.sat });
     });
   },
 };
@@ -1617,8 +1626,16 @@ function renderSide() {
   if (App.tool === "brush") h += sec("Pinsel", `<label class="sec"><span>Stabilisator: <b id="stab-v">${to.stab}</b></span><input type="range" id="to-stab" data-key="stab" min="0" max="40" value="${to.stab}"></label><p class="help">Je höher, desto ruhiger wird die Linie. Die Linie läuft dem Mauszeiger dann wie an einer Schnur hinterher.</p>`);
   if (App.tool === "offset") h += sec("Parallele", numField("Abstand", "offset", 0.5, 60, 0.5, "mm") + `<label class="row"><input type="checkbox" id="to-offsetBoth" ${to.offsetBoth ? "checked" : ""}> Auf beiden Seiten</label><p class="help">Ideal für Doppellinien, Ränder und Bänder.</p>`);
   if (App.tool === "fill") {
-    const pal = PALETTES[App.palette].colors;
-    h += sec("Farbe", `<div class="swatches">${pal.map((c, i) => `<button class="sw" data-slot="${i}" style="background:${c}" aria-pressed="${to.slot === i}" title="${i ? "Farbe " + i : "Grundfarbe (Füllung entfernen)"}"><small>${i || "G"}</small></button>`).join("")}</div><p class="help">G = Grundfarbe. Die Farben folgen der Palette oben rechts – wechselst du die Palette, färbt sich alles mit um.</p>`);
+    const t = App.tile, cols = t.colors;
+    if (!(to.fc < cols.length)) to.fc = -1;
+    h += sec("Farbe", `<div class="swatches">
+        <button class="sw sw-ground" data-fc="-1" style="background:${groundColor(t)}" aria-pressed="${to.fc === -1}" title="Grundfarbe – Füllung entfernen"><small>G</small></button>
+        ${cols.map((c, i) => `<button class="sw" data-fc="${i}" style="background:${c}" aria-pressed="${to.fc === i}" title="Farbe ${i + 1}"></button>`).join("")}
+        <button class="sw sw-add" data-act="coladd" title="Farbe hinzufügen">+</button>
+      </div>
+      ${to.fc >= 0 ? `<span class="label-sm" style="margin-top:6px">Sättigung</span><div class="swatches">${SATS.map(sv => `<button class="sw sw-sat" data-sat="${sv}" style="background:${tint(cols[to.fc], sv)}" aria-pressed="${to.sat === sv}" title="${sv} % Sättigung"><small>${sv}</small></button>`).join("")}</div>
+      <button class="btn" data-act="setground" style="margin-top:4px">Als Grundfarbe der Fliese setzen</button>` : ""}
+      <p class="help">G = Grundfarbe (alle nicht gefärbten Felder). Farbe wählen, dann die Sättigung – 100 % ist die volle Farbe, 10 % fast Weiß. Farben ändern oder hinzufügen: oben rechts in der Palette. Änderungen gelten nur für diese Fliese.</p>`);
   }
   if (App.tool === "merge") h += sec("Flächen verbinden", `<p class="help">Beispiel: Zwei überlappende Rechtecke zeichnen, dann durch alle Teile des Pluszeichens ziehen – übrig bleibt nur die Außenlinie.</p>`);
   if (App.tool === "cut") h += sec("Stück löschen", `<p class="help">Gelöscht wird immer nur das Stück zwischen zwei Kreuzungen. Mit <b>Zurück</b> kommt es wieder.</p>`);
@@ -1683,7 +1700,8 @@ function bindSide() {
   side.querySelectorAll("[data-opt]").forEach(b => b.addEventListener("click", () => {
     const k = b.dataset.opt; App.to[k] = (k === "corner" || k === "swingCorner") ? b.dataset.val === "1" : b.dataset.val; renderSide();
   }));
-  side.querySelectorAll("[data-slot]").forEach(b => b.addEventListener("click", () => { App.to.slot = +b.dataset.slot; renderSide(); }));
+  side.querySelectorAll("[data-fc]").forEach(b => b.addEventListener("click", () => { const v = +b.dataset.fc; if (v !== App.to.fc) App.to.sat = 100; App.to.fc = v; renderSide(); }));
+  side.querySelectorAll("[data-sat]").forEach(b => b.addEventListener("click", () => { App.to.sat = +b.dataset.sat; renderSide(); }));
   const chk = (id, key, re) => { const el = $("#" + id); if (el) el.addEventListener("change", () => { App.to[key] = el.checked; if (re) renderSide(); }); };
   chk("to-rectCenter", "rectCenter"); chk("to-offsetBoth", "offsetBoth"); chk("to-repFull", "repFull", true);
   const num = (id, fn) => { const el = $("#" + id); if (el) el.addEventListener("change", () => { const v = parseFloat(el.value); if (v > 0) fn(v); }); };
@@ -1713,6 +1731,8 @@ function sideAction(a) {
     case "bgdel": removeBackground(); break;
     case "bgrot": rotateBackground(); break;
     case "check": startLineCheck(null); break;
+    case "coladd": addColor(); break;
+    case "setground": edit(() => { App.tile.ground = { c: App.to.fc, sat: App.to.sat }; }); toast("Grundfarbe gesetzt"); break;
     case "swingdone": if (App.st && Tools.swing) Tools.swing.finish(false); break;
     case "deltile": {
       $("#deltile-confirm").innerHTML = `<div class="row" style="margin-top:4px"><span class="help" style="flex:1">„${esc(App.tile.name)}“ endgültig aus der Bibliothek löschen?</span><button class="btn danger" id="deltile-yes">Ja, löschen</button></div>`;
@@ -1791,17 +1811,85 @@ function buildToolbar() {
     `<button class="tool" data-tool="${t.id}" aria-pressed="false" title="${t.name} (Taste ${t.key.toUpperCase()})"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${I[t.id]}</svg>${t.name}</button>`).join("");
   nav.querySelectorAll(".tool").forEach(b => b.onclick = () => setTool(b.dataset.tool));
 }
+// ------------------------------------------------------------------ Palette der Fliese (oben rechts)
 function buildPalettes() {
-  $("#palettes").innerHTML = `<span class="label-sm">Farben</span>` + PALETTES.map((p, i) => `<button class="pal" data-pal="${i}" title="${p.name}" aria-pressed="${i === App.palette}">${p.colors.map(c => `<span style="background:${c}"></span>`).join("")}</button>`).join("");
-  document.querySelectorAll("[data-pal]").forEach(b => b.onclick = () => {
-    App.palette = +b.dataset.pal; buildPalettes(); renderAll(); renderSide();
-    if (App.tile) { App.tile.palette = App.palette; if (window.Store) scheduleSave(); }
-    try { localStorage.setItem("fa-palette", App.palette); } catch (e) {}
-    toast("Farben dieser Fliese: " + PALETTES[App.palette].name);
+  const t = App.tile, el = $("#palettes");
+  if (!el) return;
+  if (!t) { el.innerHTML = ""; return; }
+  el.innerHTML = `<span class="label-sm">Farben</span><div class="palbar">${t.colors.map((c, i) => `<button class="pc" data-pc="${i}" style="background:${c}" title="Farbe ${i + 1} – klicken zum Ändern"></button>`).join("")}<button class="pc pc-add" id="pal-add" title="Farbe hinzufügen">+</button></div><button class="btn pal-take" id="pal-take" title="Farbpalette einer anderen Fliese übernehmen">Übernehmen …</button>`;
+  el.querySelectorAll("[data-pc]").forEach(b => b.onclick = () => openColorMenu(b, +b.dataset.pc));
+  $("#pal-add").onclick = () => addColor();
+  $("#pal-take").onclick = e => openTakeMenu(e.currentTarget);
+}
+function colorsChanged() { buildPalettes(); renderAll(); renderSide(); nbCache.clear(); if (window.Store) scheduleSave(); }
+function pickColor(start, onPick) {
+  const inp = document.createElement("input");
+  inp.type = "color"; inp.value = start || "#888888";
+  inp.style.cssText = "position:fixed;left:-50px;top:0;opacity:0";
+  document.body.appendChild(inp);
+  inp.addEventListener("input", () => onPick(inp.value, false));
+  inp.addEventListener("change", () => { onPick(inp.value, true); inp.remove(); });
+  inp.click();
+}
+function addColor() {
+  let added = false;
+  pickColor("#7a6a55", (hex, done) => {
+    const t = App.tile;
+    if (!added) { pushHistory(); t.colors.push(hex); added = true; } else t.colors[t.colors.length - 1] = hex;
+    if (done) { App.to.fc = t.colors.length - 1; App.to.sat = 100; toast("Farbe hinzugefügt"); }
+    colorsChanged();
   });
 }
+function colorUsed(t, i) { return (t.fills || []).some(f => f.c === i) || (t.ground && t.ground.c === i); }
+function openColorMenu(btn, i) {
+  closeFloatMenu();
+  const t = App.tile, used = colorUsed(t, i);
+  const m = document.createElement("div");
+  m.className = "menu"; m.id = "float-menu"; m.style.minWidth = "230px";
+  const r = btn.getBoundingClientRect();
+  m.style.top = (r.bottom + 8) + "px"; m.style.left = Math.min(r.left - 20, innerWidth - 250) + "px";
+  m.innerHTML = `<div class="colmenu-head"><span style="background:${t.colors[i]}"></span>Farbe ${i + 1}</div>
+    <div class="colmenu-sats">${SATS.map(sv => `<span style="background:${tint(t.colors[i], sv)}" title="${sv} %"></span>`).join("")}</div>
+    <button data-cm="edit">Farbe ändern …<small>ändert sich nur bei dieser Fliese</small></button>
+    <button data-cm="use">Zum Färben nehmen</button>
+    <button data-cm="del" ${used ? "disabled" : ""}>Aus der Palette entfernen<small>${used ? "wird in dieser Fliese verwendet" : "wird nicht verwendet"}</small></button>`;
+  document.body.appendChild(m);
+  m.querySelector('[data-cm="edit"]').onclick = () => {
+    closeFloatMenu(); let first = true;
+    pickColor(t.colors[i], hex => { if (first) { pushHistory(); first = false; } t.colors[i] = hex; colorsChanged(); });
+  };
+  m.querySelector('[data-cm="use"]').onclick = () => { closeFloatMenu(); App.to.fc = i; App.to.sat = 100; setTool("fill"); };
+  m.querySelector('[data-cm="del"]').onclick = () => {
+    if (used) return;
+    closeFloatMenu(); pushHistory();
+    t.colors.splice(i, 1);
+    for (const f of t.fills) if (f.c > i) f.c--;
+    if (t.ground && t.ground.c > i) t.ground.c--;
+    if (App.to.fc >= t.colors.length) App.to.fc = -1;
+    changed(); colorsChanged();
+  };
+  setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
+}
+function openTakeMenu(btn) {
+  closeFloatMenu();
+  const t = App.tile, others = App.lib.filter(x => x.id !== t.id).map(x => normalizeTile(JSON.parse(JSON.stringify(x))));
+  const m = document.createElement("div");
+  m.className = "menu nb-menu"; m.id = "float-menu";
+  const r = btn.getBoundingClientRect();
+  m.style.top = (r.bottom + 8) + "px"; m.style.left = Math.max(8, Math.min(r.right - 320, innerWidth - 330)) + "px"; m.style.minWidth = "310px";
+  m.innerHTML = `<div class="menu-sep">Palette übernehmen von …</div>` + (others.length ? others.map(x => `<button data-take="${x.id}"><span class="nb-item">${thumb(x)}<span>${escapeHtml(x.name)}<span class="mini-pal">${x.colors.map(c => `<i style="background:${c}"></i>`).join("")}</span></span></span></button>`).join("") : `<p class="help" style="padding:8px">Es gibt noch keine andere Fliese.</p>`) +
+    `<p class="help" style="padding:6px 10px 2px;max-width:290px">Die Farben werden nach ihrer Nummer übernommen: Farbe 1 wird zu Farbe 1 usw. Felder behalten ihre Farbnummer und Sättigung.</p>`;
+  document.body.appendChild(m);
+  m.querySelectorAll("[data-take]").forEach(b => b.onclick = () => {
+    const src = others.find(x => x.id === b.dataset.take);
+    closeFloatMenu(); pushHistory();
+    const n = Math.max(src.colors.length, t.colors.length);
+    t.colors = Array.from({ length: n }, (_, i) => src.colors[i] ?? t.colors[i]);
+    colorsChanged(); toast("Palette von „" + src.name + "“ übernommen");
+  });
+  setTimeout(() => document.addEventListener("pointerdown", floatAway), 0);
+}
 function initUI() {
-  try { const v = localStorage.getItem("fa-palette"); if (v !== null) App.palette = +v || 0; } catch (e) {}
   buildCanvas(); buildToolbar(); buildPalettes();
   $("#tile-name").addEventListener("change", e => { App.tile.name = e.target.value.trim() || "Fliese"; renderSide(); scheduleSave(); });
   document.querySelectorAll("#tile-type button").forEach(b => b.onclick = () => toggleType(b.dataset.type));
@@ -1822,16 +1910,12 @@ function loadTileIntoEditor(tile, bgData) {
   if (App.check) closeCheck();
   if (window.normalizeTile) normalizeTile(tile);
   App.tile = tile;
-  // Jede Fliese merkt sich ihre eigene Farbpalette
-  if (tile.palette === undefined || tile.palette === null || !PALETTES[tile.palette]) tile.palette = App.palette;
-  App.palette = tile.palette;
-  if (document.querySelector("#palettes .pal")) buildPalettes();
   App.bgImg = bgData || null;
   App.sel = []; App.st = null; App.arr = null; App.arrDirty = true;
   App.hist = { undo: [], redo: [] };
   flatCache = new WeakMap();
   updateUndoButtons();
-  syncTop(); renderAll(); renderSide();
+  syncTop(); buildPalettes(); renderAll(); renderSide();
   requestAnimationFrame(fitView);
   scheduleArrange(0);
 }
