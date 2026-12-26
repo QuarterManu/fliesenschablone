@@ -216,7 +216,20 @@ async function openLibrary() {
       <button class="btn primary" id="lib-save">Backup speichern</button></footer>`, { width: "1000px", height: "86vh" });
   if (keepScroll) { const b = d.querySelector(":scope > .body"); if (b) b.scrollTop = keepScroll; }
   d.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { App.libFilter = b.dataset.filter; openLibrary(); });
-  const toggle = id => { App.libSel.has(id) ? App.libSel.delete(id) : App.libSel.add(id); openLibrary(); };
+  // Auswahl direkt in der Ansicht umschalten, ohne die Bibliothek neu aufzubauen (die Ansicht bleibt stehen)
+  const updSel = () => {
+    const n = App.libSel.size, bar = d.querySelector(".lib-selbar");
+    d.querySelectorAll(".lib-card").forEach(c => { const on = App.libSel.has(c.dataset.id); c.classList.toggle("picked", on); const ck = c.querySelector(".lib-check"); if (ck) ck.textContent = on ? "✓" : ""; });
+    if (!bar) return;
+    bar.querySelector("b").textContent = n + " ausgewählt";
+    $("#lib-selnone").disabled = !n;
+    const del = $("#lib-seldel"); del.disabled = !n; del.dataset.armed = ""; del.classList.remove("primary");
+    del.textContent = (n === 1 ? "1 Fliese" : n + " Fliesen") + " löschen";
+  };
+  const toggle = id => {
+    App.libSel.has(id) ? App.libSel.delete(id) : App.libSel.add(id);
+    if (App.libSelMode && d.querySelector(".lib-selbar")) updSel(); else openLibrary();
+  };
   d.querySelectorAll(".lib-card").forEach(c => {
     const open = () => { closeModal(); openTile(c.dataset.id); };
     c.addEventListener("click", e => {
@@ -228,8 +241,8 @@ async function openLibrary() {
   });
   $("#lib-selmode").onclick = () => { App.libSelMode = !App.libSelMode; if (!App.libSelMode) App.libSel.clear(); openLibrary(); };
   if (App.libSelMode) {
-    $("#lib-selall").onclick = () => { for (const t of list) App.libSel.add(t.id); openLibrary(); };
-    $("#lib-selnone").onclick = () => { App.libSel.clear(); openLibrary(); };
+    $("#lib-selall").onclick = () => { for (const t of list) App.libSel.add(t.id); updSel(); };
+    $("#lib-selnone").onclick = () => { App.libSel.clear(); updSel(); };
     $("#lib-seldone").onclick = () => { App.libSelMode = false; App.libSel.clear(); openLibrary(); };
     $("#lib-seldel").onclick = async e => {
       const b = e.currentTarget, ids = [...App.libSel].filter(id => App.lib.some(t => t.id === id));
