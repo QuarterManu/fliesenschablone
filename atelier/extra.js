@@ -174,6 +174,9 @@ function lastBackupText() {
   return "Letztes Backup: " + (days <= 0 ? "heute" : days === 1 ? "gestern" : `vor ${days} Tagen`) + ".";
 }
 async function openLibrary() {
+  // Beim Neuzeichnen der offenen Bibliothek (Auswahl, Filter, Löschen) die Scrollposition behalten
+  const prevBody = !$("#modal").hidden && $("#modal .lib-head") ? $("#modal .dialog > .body") : null;
+  const keepScroll = prevBody ? prevBody.scrollTop : 0;
   await saveCurrent();
   const fmtDate = ts => new Date(ts || Date.now()).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
   const f = App.libFilter;
@@ -191,7 +194,7 @@ async function openLibrary() {
       </div>`).join("")}</div>` : `<p class="help">In dieser Kategorie gibt es noch keine Fliese. Die Kategorie stellst du bei jeder Fliese rechts unter „Fliese“ ein.</p>`;
   const d = openModal(`<header><h2>Bibliothek</h2><button class="btn" data-close>Schließen</button></header>
     <div class="body">
-      <div class="row" style="margin-bottom:10px">
+      <div class="row lib-head" style="margin-bottom:10px">
         <button class="btn primary" id="lib-new">+ Neue Fliese (leer)</button>
         <button class="btn primary" id="lib-photo">+ Neue Fliese aus Foto</button>
         <button class="btn" id="lib-selmode" aria-pressed="${App.libSelMode}" title="Mehrere Fliesen auf einmal auswählen, z. B. zum Löschen (auch: Strg + Klick auf eine Fliese)">☑ Mehrere auswählen</button>
@@ -211,6 +214,7 @@ async function openLibrary() {
     <footer><span class="help" style="flex:1;align-self:center">Alle Fliesen werden automatisch in diesem Browser gespeichert. ${lastBackupText()}</span>
       <button class="btn" id="lib-load">Backup laden …</button>
       <button class="btn primary" id="lib-save">Backup speichern</button></footer>`, { width: "1000px", height: "86vh" });
+  if (keepScroll) { const b = d.querySelector(":scope > .body"); if (b) b.scrollTop = keepScroll; }
   d.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { App.libFilter = b.dataset.filter; openLibrary(); });
   const toggle = id => { App.libSel.has(id) ? App.libSel.delete(id) : App.libSel.add(id); openLibrary(); };
   d.querySelectorAll(".lib-card").forEach(c => {
