@@ -522,7 +522,7 @@ function scheduleArrange(delay = 160) {
   }, delay);
 }
 function computeArrangement() {
-  try { App.arr = C.arrange(App.tile); App.arrDirty = false; }
+  try { App.arr = C.arrange(App.tile); App.arrDirty = false; if (App.arr.upgraded && typeof scheduleSave === "function") scheduleSave(); }
   catch (e) { console.error(e); }
   $("#busy-chip").classList.remove("on");
   App.keyCache = null;
@@ -1073,7 +1073,7 @@ Tools.merge = {
       // jeweils kleinste Fläche nehmen
       const pick = (q) => { let best = null; for (const f of set) if (C.pointInFace(q, f) && (!best || f.area < best.area)) best = f; return best; };
       const A = pick([m[0] + n[0], m[1] + n[1]]), B = pick([m[0] - n[0], m[1] - n[1]]);
-      if (A && B && A !== B && fa && fb) add.push({ x: C.r3(m[0]), y: C.r3(m[1]) });
+      if (A && B && A !== B && fa && fb) add.push(C.makeEraser(App.tile, pc));
     }
     if (add.length) edit(() => App.tile.erasers.push(...add));
     else renderOverlay();
@@ -1096,7 +1096,7 @@ Tools.cut = {
   up() {
     const st = App.st; App.st = null; App.hover = null;
     if (!st || !st.erased.length) { renderOverlay(); return; }
-    edit(() => { for (const pc of st.erased) { const m = C.pointAtLength(pc.pts, pc.len / 2); App.tile.erasers.push({ x: C.r3(m[0]), y: C.r3(m[1]) }); } });
+    edit(() => { for (const pc of st.erased) App.tile.erasers.push(C.makeEraser(App.tile, pc)); });
   },
 };
 // --- Färben
@@ -1348,8 +1348,7 @@ function canAutoFix(is) {
 function autoFix(is) {
   const t = App.tile;
   if (is.kind === "over") {
-    const m = C.pointAtLength(is.piece.pts, is.piece.len / 2);
-    t.erasers.push({ x: C.r3(m[0]), y: C.r3(m[1]) });
+    t.erasers.push(C.makeEraser(t, is.piece));
     return true;
   }
   const se = shapeEndAt(is.E);
@@ -1579,7 +1578,7 @@ function resizeTile(S) {
   const t = App.tile, k = S / t.size;
   edit(() => {
     t.shapes = t.shapes.map(s => ({ ...C.mapShape(s, [k, 0, 0, k], [0, 0]), id: s.id }));
-    t.erasers = t.erasers.map(e => ({ x: e.x * k, y: e.y * k }));
+    t.erasers = t.erasers.map(e => ({ ...e, x: e.x * k, y: e.y * k, ...(e.pts ? { pts: e.pts.map(p => [p[0] * k, p[1] * k]) } : {}) }));
     t.fills = t.fills.map(f => ({ ...f, x: f.x * k, y: f.y * k }));
     t.size = S;
   });

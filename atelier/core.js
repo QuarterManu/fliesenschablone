@@ -293,9 +293,48 @@ const Core = (() => {
     }
     return out;
   }
+  // Welche Formen (inkl. Spiegelbilder) laufen durch Punkt p?
+  function shapesAt(tile, p, tol = 0.3) {
+    const S = tile.size, ops = GROUPS[tile.sym].ops, ids = [];
+    for (const s of tile.shapes) {
+      let hit = false;
+      for (const pl of flatten(s)) {
+        for (const op of ops) {
+          const img = op === "id" ? pl : pl.map(q => opApply(op, q, S));
+          if (distToPolyline(p, img)[0] < tol) { hit = true; break; }
+        }
+        if (hit) break;
+      }
+      if (hit) ids.push(s.id);
+    }
+    return ids;
+  }
+  // Polylinie vereinfachen (Douglas-Peucker)
+  function simplify(pts, tol = 0.05) {
+    if (pts.length < 3) return pts.map(p => p.slice());
+    const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+    const st = [[0, pts.length - 1]];
+    while (st.length) {
+      const [a, b] = st.pop(); let md = 0, mi = -1;
+      for (let i = a + 1; i < b; i++) { const d = distToPolyline(pts[i], [pts[a], pts[b]])[0]; if (d > md) { md = d; mi = i; } }
+      if (md > tol) { keep[mi] = 1; st.push([a, mi], [mi, b]); }
+    }
+    return pts.filter((_, i) => keep[i]).map(p => [r3(p[0]), r3(p[1])]);
+  }
+  // Radierer für ein Linienstück: merkt sich die ganze Länge des Stücks und welche Formen dort liegen.
+  // So taucht ein gelöschtes Stück nicht wieder auf, wenn später eine neue Linie es teilt,
+  // und eine neue Linie, die genau darüber gezogen wird, bleibt sichtbar.
+  function makeEraser(tile, pc) {
+    const m = pointAtLength(pc.pts, pc.len / 2);
+    return { x: r3(m[0]), y: r3(m[1]), pts: simplify(pc.pts), s: shapesAt(tile, m) };
+  }
   function expandPoints(list, tile) {
     const ops = GROUPS[tile.sym].ops, out = [];
-    for (const e of list) for (const op of ops) out.push({ ...e, x: opApply(op, [e.x, e.y], tile.size)[0], y: opApply(op, [e.x, e.y], tile.size)[1] });
+    for (const e of list) for (const op of ops) {
+      const q = opApply(op, [e.x, e.y], tile.size), o = { ...e, x: q[0], y: q[1], src: e, op };
+      if (e.pts) o.pts = e.pts.map(p => opApply(op, p, tile.size));
+      out.push(o);
+    }
     return out;
   }
 
@@ -441,13 +480,29 @@ const Core = (() => {
       return { ids, pts, mid, len: L, bbox: [x0, y0, x1, y1], frame };
     }).filter(pc => pc.len > 1e-4 && inside(pc.mid));
     // Gelöschte Stücke entfernen
-    const erasers = expandPoints(tile.erasers || [], tile);
+    const erasers = expandPoints(tile.erasers || [], tile), upgrades = [];
+    for (const e of erasers) if (e.pts) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of e.pts) { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); }
+      e.bb = [x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5]; e.sset = new Set(e.s || []);
+    }
     pieces = pieces.filter(pc => {
       if (pc.frame) return true;
+      let cover = null;
       for (const e of erasers) {
+        if (e.pts) {
+          // neuer Radierer: Stückmitte liegt auf dem gelöschten Stück, und dort liegen nur Formen,
+          // die beim Löschen schon da waren
+          const m = pc.mid;
+          if (m[0] < e.bb[0] || m[0] > e.bb[2] || m[1] < e.bb[1] || m[1] > e.bb[3]) continue;
+          if (distToPolyline(m, e.pts)[0] > 0.35) continue;
+          if (!cover) cover = shapesAt(tile, m);
+          if (cover.every(id => e.sset.has(id))) { pc.eraser = e; return false; }
+          continue;
+        }
         const p = [e.x, e.y];
         if (p[0] < pc.bbox[0] - 0.5 || p[0] > pc.bbox[2] + 0.5 || p[1] < pc.bbox[1] - 0.5 || p[1] > pc.bbox[3] + 0.5) continue;
-        if (distToPolyline(p, pc.pts)[0] < 0.35 && dist(p, pc.pts[0]) > 0.25 && dist(p, pc.pts[pc.pts.length - 1]) > 0.25) return false;
+        if (distToPolyline(p, pc.pts)[0] < 0.35 && dist(p, pc.pts[0]) > 0.25 && dist(p, pc.pts[pc.pts.length - 1]) > 0.25) { if (e.op === "id") upgrades.push({ src: e.src, pc }); return false; }
       }
       return true;
     });
@@ -483,7 +538,9 @@ const Core = (() => {
     }
     const nodeSet = new Map();
     for (const pc of pieces) for (const p of [pc.pts[0], pc.pts[pc.pts.length - 1]]) nodeSet.set(Math.round(p[0] * 20) + ":" + Math.round(p[1] * 20), p);
-    return { pieces, faces, nodes: [...nodeSet.values()] };
+    // alte Radierpunkte (nur Punkt) auf das neue Format bringen
+    for (const u of upgrades) if (!u.src.pts) { const ne = makeEraser(tile, u.pc); u.src.pts = ne.pts; u.src.s = ne.s; }
+    return { pieces, faces, nodes: [...nodeSet.values()], upgraded: upgrades.length };
   }
 
   function faceD(f) { return ptsToD(f.ring, true) + f.holes.map(h => ptsToD(h, true)).join(""); }
@@ -627,6 +684,6 @@ const Core = (() => {
     uid, clamp, dist, lerp, r3, OPS, GROUPS, opApply, opApplyVec, opInverse, opDet, groupAxes,
     flatten, keyPoints, mapShape, rotM, moveShape, shapeBBox, shapeImage, pathBeziers,
     distToSeg, distToPolyline, pointInRing, pointInFace, polylineLength, pointAtLength, simplifyRDP, ringArea, ptsToD,
-    arrange, faceD, tilePolylines, expandPoints, offsetShape, regularPolygon, star, leaf, warpToSquare, orderQuad,
+    arrange, faceD, tilePolylines, expandPoints, shapesAt, makeEraser, simplify, offsetShape, regularPolygon, star, leaf, warpToSquare, orderQuad,
   };
 })();
